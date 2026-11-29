@@ -14,13 +14,21 @@ namespace Test.StatisticalModels;
 /// <summary>
 /// The indicator path (<see cref="IndicatorDesign"/>, QuantProject gap DIFFSLOW) against the dense algebra it replaces,
 /// which stays reachable as the yardstick (<c>denseYardstick</c>): the same problems fitted both ways in one build must
-/// agree to the tolerances fixed in the plan before any code (DIFFSLOW PLAN section 4, rule 2). Every comparison also
-/// asserts that the fast fit really took the indicator path, so a screen that never passed could not make it pass.
+/// agree to rule 2 of the plan (DIFFSLOW PLAN section 4b, as revised by the user after the first run). Every comparison
+/// also asserts that the fast fit really took the indicator path, so a screen that never passed could not make it pass.
 /// </summary>
 /// <remarks>
-/// Tolerances: REML criterion and σ² 1e-9 relative; design and peptide coefficients 1e-8 absolute; unscaled covariance
-/// 1e-8 relative to sqrt(Uᵢᵢ·Uⱼⱼ); Satterthwaite df of each coefficient 1e-6 relative; status, robust converged and fell
-/// back identical; robust rounds within 1.
+/// <para>
+/// <b>At one θ</b> (<see cref="NestedMixedModel.CriterionAt"/>) the two algebras' REML criterion and penalised residual sum
+/// of squares agree within 1e-12 relative.
+/// </para>
+/// <para>
+/// <b>End to end:</b> REML criterion and σ² 1e-7 relative; design and peptide coefficients 1e-8 absolute; unscaled
+/// covariance 5e-6 relative to sqrt(Uᵢᵢ·Uⱼⱼ); Satterthwaite df of each coefficient 1e-5 relative; status, robust converged
+/// and fell back identical; robust rounds within 1. The REML criterion is flat at its optimum, so rounding decides where
+/// the optimiser stops: the limits were set from the dense code's own reproducibility, which each comparison reports
+/// beside it (the dense fit of the same problem with its observations in reverse order).
+/// </para>
 /// </remarks>
 [TestFixture]
 [ExcludeFromCodeCoverage]
@@ -84,11 +92,38 @@ public class NestedMixedModelIndicatorTests
         return new NestedMixedModelProblem(y, x, nuisance, sample, structure == RandomStructure.Sample ? null : individual);
     }
 
+    /// <summary>The problem with its observations in reverse order: the same model, rounded differently.</summary>
+    private static NestedMixedModelProblem Reversed(NestedMixedModelProblem p)
+    {
+        int n = p.Response.Count, c = p.Common.GetLength(1);
+        var common = new double[n, c];
+        var nuisance = p.Nuisance is null ? null : new double[n, p.Nuisance.GetLength(1)];
+        for (int r = 0; r < n; r++)
+        {
+            int i = n - 1 - r;
+            for (int j = 0; j < c; j++) common[r, j] = p.Common[i, j];
+            if (nuisance is not null)
+                for (int j = 0; j < nuisance.GetLength(1); j++) nuisance[r, j] = p.Nuisance![i, j];
+        }
+        return new NestedMixedModelProblem(p.Response.Reverse().ToArray(), common, nuisance, p.Sample.Reverse().ToArray(),
+            p.Individual?.Reverse().ToArray());
+    }
+
     /// <summary>The largest difference of each compared quantity over a set of comparisons, for the PR's report.</summary>
     private sealed class Largest
     {
         public double Criterion, Sigma2, Coefficient, Unscaled, Df;
         public int Rounds;
+
+        public void Update(Largest o)
+        {
+            Criterion = Math.Max(Criterion, o.Criterion);
+            Sigma2 = Math.Max(Sigma2, o.Sigma2);
+            Coefficient = Math.Max(Coefficient, o.Coefficient);
+            Unscaled = Math.Max(Unscaled, o.Unscaled);
+            Df = Math.Max(Df, o.Df);
+            Rounds = Math.Max(Rounds, o.Rounds);
+        }
 
         public override string ToString() => string.Create(CultureInfo.InvariantCulture,
             $"REML {Criterion:E2} rel; sigma2 {Sigma2:E2} rel; coefficients {Coefficient:E2} abs; unscaled {Unscaled:E2} rel; " +
@@ -97,29 +132,54 @@ public class NestedMixedModelIndicatorTests
 
     private static double Relative(double a, double b) => Math.Abs(a - b) / Math.Max(Math.Abs(b), double.Epsilon);
 
-    /// <summary>Fits <paramref name="problems"/> both ways and asserts they agree; returns the largest differences.</summary>
-    private static Largest AssertSameFits(IReadOnlyList<NestedMixedModelProblem> problems, bool robust, bool estimableOnly = false)
+    /// <summary>
+    /// Fits <paramref name="problems"/> both ways and asserts they agree; returns the largest differences, and the dense
+    /// code's own differences when the same problems are given with their observations reversed.
+    /// </summary>
+    private static (Largest Fast, Largest DenseReversed) AssertSameFits(IReadOnlyList<NestedMixedModelProblem> problems, bool robust,
+        bool estimableOnly = false)
     {
         var fast = NestedMixedModel.Fit(problems, Names, 1, robust, RoundLimit, estimableOnly);
         var dense = NestedMixedModel.Fit(problems, Names, 1, robust, RoundLimit, estimableOnly, denseYardstick: true);
+        var reversed = NestedMixedModel.Fit(problems.Select(Reversed).ToList(), Names, 1, robust, RoundLimit, estimableOnly,
+            denseYardstick: true);
+        return (Compare(fast, dense, problems.Count, assert: true), Compare(reversed, dense, problems.Count, assert: false));
+    }
+
+    /// <summary>The differences of <paramref name="fit"/> from <paramref name="dense"/>, asserted to rule 2 when asked.</summary>
+    private static Largest Compare(NestedMixedModelFit fit, NestedMixedModelFit dense, int features, bool assert)
+    {
+        var fast = fit;
         var largest = new Largest();
         int p = Names.Length;
-        for (int f = 0; f < problems.Count; f++)
+        void That(double value, double limit, string what)
+        {
+            if (assert) Assert.That(value, Is.LessThanOrEqualTo(limit), what);
+        }
+        for (int f = 0; f < features; f++)
         {
             Assert.That(dense.IndicatorPathValues[f], Is.False, "the yardstick must take the dense path");
-            Assert.That(fast.Status[f], Is.EqualTo(dense.Status[f]), $"feature {f}: status");
-            Assert.That(fast.RobustConverged[f], Is.EqualTo(dense.RobustConverged[f]), $"feature {f}: robust converged");
-            Assert.That(fast.RobustFellBack[f], Is.EqualTo(dense.RobustFellBack[f]), $"feature {f}: robust fell back");
+            if (!assert)
+            {
+                if (dense.Status[f] != FeatureFitStatus.Fitted || fast.Status[f] != FeatureFitStatus.Fitted) continue;
+            }
+            if (assert)
+            {
+                Assert.That(fast.Status[f], Is.EqualTo(dense.Status[f]), $"feature {f}: status");
+                Assert.That(fast.RobustConverged[f], Is.EqualTo(dense.RobustConverged[f]), $"feature {f}: robust converged");
+                Assert.That(fast.RobustFellBack[f], Is.EqualTo(dense.RobustFellBack[f]), $"feature {f}: robust fell back");
+            }
             int rounds = Math.Abs(fast.RobustIterations[f] - dense.RobustIterations[f]);
-            Assert.That(rounds, Is.LessThanOrEqualTo(1), $"feature {f}: robust rounds");
+            That(rounds, 1, $"feature {f}: robust rounds");
             largest.Rounds = Math.Max(largest.Rounds, rounds);
             if (dense.Status[f] != FeatureFitStatus.Fitted) continue;
-            Assert.That(fast.IndicatorPathValues[f], Is.True, $"feature {f}: the fast fit did not take the indicator path");
+            if (assert)
+                Assert.That(fast.IndicatorPathValues[f], Is.True, $"feature {f}: the fast fit did not take the indicator path");
 
             double c = Relative(fast.RemlCriterion[f], dense.RemlCriterion[f]);
             double s = Relative(fast.ResidualVariance[f], dense.ResidualVariance[f]);
-            Assert.That(c, Is.LessThanOrEqualTo(1e-9), $"feature {f}: REML criterion");
-            Assert.That(s, Is.LessThanOrEqualTo(1e-9), $"feature {f}: sigma2");
+            That(c, 1e-7, $"feature {f}: REML criterion");
+            That(s, 1e-7, $"feature {f}: sigma2");
             largest.Criterion = Math.Max(largest.Criterion, c);
             largest.Sigma2 = Math.Max(largest.Sigma2, s);
 
@@ -129,7 +189,7 @@ public class NestedMixedModelIndicatorTests
             for (int i = 0; i < fastCoefficients.Length; i++)
             {
                 double d = Math.Abs(fastCoefficients[i] - denseCoefficients[i]);
-                Assert.That(d, Is.LessThanOrEqualTo(1e-8), $"feature {f}: coefficient {i}");
+                That(d, 1e-8, $"feature {f}: coefficient {i}");
                 largest.Coefficient = Math.Max(largest.Coefficient, d);
             }
             for (int i = 0; i < p; i++)
@@ -137,14 +197,14 @@ public class NestedMixedModelIndicatorTests
                 {
                     double scale = Math.Sqrt(dense.UnscaledCovariance(f, i, i) * dense.UnscaledCovariance(f, j, j));
                     double d = Math.Abs(fast.UnscaledCovariance(f, i, j) - dense.UnscaledCovariance(f, i, j)) / scale;
-                    Assert.That(d, Is.LessThanOrEqualTo(1e-8), $"feature {f}: unscaled covariance [{i},{j}]");
+                    That(d, 5e-6, $"feature {f}: unscaled covariance [{i},{j}]");
                     largest.Unscaled = Math.Max(largest.Unscaled, d);
                 }
             for (int i = 0; i < p; i++)
             {
                 var unit = Enumerable.Range(0, p).Select(j => j == i ? 1.0 : 0.0).ToArray();
                 double d = Relative(fast.SatterthwaiteDf(f, unit), dense.SatterthwaiteDf(f, unit));
-                Assert.That(d, Is.LessThanOrEqualTo(1e-6), $"feature {f}: Satterthwaite df of coefficient {i}");
+                That(d, 1e-5, $"feature {f}: Satterthwaite df of coefficient {i}");
                 largest.Df = Math.Max(largest.Df, d);
             }
         }
@@ -159,15 +219,18 @@ public class NestedMixedModelIndicatorTests
                     yield return new TestCaseData(peptides, structure, robust);
     }
 
-    private static IEnumerable<TestCaseData> RequiredCases() => Cases(20, 60);
-    private static IEnumerable<TestCaseData> LargeCases() => Cases(200, 1000);
+    // The 60-peptide paired robust case takes half a minute on the dense yardstick, so it runs with the large ones.
+    private static bool Slow(TestCaseData c) =>
+        (int)c.Arguments[0]! == 60 && (RandomStructure)c.Arguments[1]! == RandomStructure.IndividualAndSample && (bool)c.Arguments[2]!;
+    private static IEnumerable<TestCaseData> RequiredCases() => Cases(20, 60).Where(c => !Slow(c));
+    private static IEnumerable<TestCaseData> LargeCases() => Cases(60).Where(Slow).Concat(Cases(200, 1000));
 
     [TestCaseSource(nameof(RequiredCases))]
     public void TheIndicatorPathEqualsTheDenseYardstick(int peptides, RandomStructure structure, bool robust)
     {
         var problems = Enumerable.Range(0, 3).Select(seed => Simulate(peptides, structure, robust, 1000 * peptides + seed)).ToList();
-        var largest = AssertSameFits(problems, robust);
-        TestContext.Out.WriteLine($"{peptides} peptides, {structure}, robust {robust}: {largest}");
+        var (fast, reversed) = AssertSameFits(problems, robust);
+        TestContext.Out.WriteLine($"RULE2\t{peptides}\t{structure}\t{robust}\tfast vs dense: {fast}\tdense reversed vs dense: {reversed}");
     }
 
     /// <summary>The plan's 200- and 1,000-peptide problems: minutes on the dense yardstick, so run on demand and reported.</summary>
@@ -175,8 +238,44 @@ public class NestedMixedModelIndicatorTests
     [TestCaseSource(nameof(LargeCases))]
     public void TheIndicatorPathEqualsTheDenseYardstickOnLargeProteins(int peptides, RandomStructure structure, bool robust)
     {
-        var largest = AssertSameFits(new[] { Simulate(peptides, structure, robust, 1000 * peptides) }, robust);
-        TestContext.Out.WriteLine($"{peptides} peptides, {structure}, robust {robust}: {largest}");
+        var (fast, reversed) = AssertSameFits(new[] { Simulate(peptides, structure, robust, 1000 * peptides) }, robust);
+        TestContext.Out.WriteLine($"RULE2\t{peptides}\t{structure}\t{robust}\tfast vs dense: {fast}\tdense reversed vs dense: {reversed}");
+    }
+
+    /// <summary>
+    /// Rule 2 part 1: at one θ the indicator algebra gives the dense algebra's REML criterion and penalised residual sum of
+    /// squares within 1e-12 relative. θ is taken at, below and above the dense fit's optimum, and at 0.
+    /// </summary>
+    [TestCaseSource(nameof(RequiredCases))]
+    public void AtOneThetaTheIndicatorAlgebraEqualsTheDenseAlgebra(int peptides, RandomStructure structure, bool robust)
+    {
+        var problem = Simulate(peptides, structure, robust, 1000 * peptides);
+        var dense = NestedMixedModel.Fit(new[] { problem }, Names, 1, false, RoundLimit, denseYardstick: true);
+        Assert.That(dense.Status[0], Is.EqualTo(FeatureFitStatus.Fitted));
+        double s2 = dense.ResidualVariance[0];
+        var optimum = structure switch
+        {
+            RandomStructure.Sample => new[] { Math.Sqrt(dense.SampleVariance[0] / s2) },
+            RandomStructure.Individual => new[] { Math.Sqrt(dense.IndividualVariance[0] / s2) },
+            _ => new[] { Math.Sqrt(dense.IndividualVariance[0] / s2), Math.Sqrt(dense.SampleVariance[0] / s2) },
+        };
+        double largest = 0;
+        foreach (double scale in new[] { 0.0, 0.5, 1.0, 2.0 })
+        {
+            var theta = optimum.Select(t => scale * t).ToArray();
+            var a = NestedMixedModel.CriterionAt(problem, Names.Length, theta, denseYardstick: false);
+            var b = NestedMixedModel.CriterionAt(problem, Names.Length, theta, denseYardstick: true);
+            Assert.That(a, Is.Not.Null);
+            Assert.That(b, Is.Not.Null);
+            Assert.That(a!.Value.Indicator, Is.True, "the indicator algebra was not used");
+            Assert.That(b!.Value.Indicator, Is.False, "the dense algebra was not used");
+            double dc = Relative(a.Value.Criterion, b.Value.Criterion), dr = Relative(a.Value.R2, b.Value.R2);
+            Assert.That(dc, Is.LessThanOrEqualTo(1e-12), $"criterion at theta x {scale}");
+            Assert.That(dr, Is.LessThanOrEqualTo(1e-12), $"r2 at theta x {scale}");
+            largest = Math.Max(largest, Math.Max(dc, dr));
+        }
+        TestContext.Out.WriteLine(string.Create(CultureInfo.InvariantCulture,
+            $"THETA\t{peptides}\t{structure}\t{robust}\tlargest criterion or r2 difference {largest:E2}"));
     }
 
     [Test]
@@ -220,16 +319,16 @@ public class NestedMixedModelIndicatorTests
     [Test]
     public void OnTitinTheIndicatorPathEqualsTheDenseYardstick()
     {
-        var largest = AssertSameFits(new[] { Titin() }, robust: false);
-        TestContext.Out.WriteLine($"titin 400, robust false: {largest}");
+        var (fast, reversed) = AssertSameFits(new[] { Titin() }, robust: false);
+        TestContext.Out.WriteLine($"RULE2\ttitin400\tSample\tFalse\tfast vs dense: {fast}\tdense reversed vs dense: {reversed}");
     }
 
     [Explicit("The robust dense yardstick on 400 peptides takes minutes; run by hand, reported in the PR.")]
     [Test]
     public void OnTitinTheRobustIndicatorPathEqualsTheDenseYardstick()
     {
-        var largest = AssertSameFits(new[] { Titin() }, robust: true);
-        TestContext.Out.WriteLine($"titin 400, robust true: {largest}");
+        var (fast, reversed) = AssertSameFits(new[] { Titin() }, robust: true);
+        TestContext.Out.WriteLine($"RULE2\ttitin400\tSample\tTrue\tfast vs dense: {fast}\tdense reversed vs dense: {reversed}");
     }
 
     private static IEnumerable<TestCaseData> ScreenCases()

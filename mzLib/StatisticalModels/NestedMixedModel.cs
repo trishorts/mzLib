@@ -515,6 +515,23 @@ namespace StatisticalModels
         }
 
         /// <summary>
+        /// The REML criterion and penalised residual sum of squares of <paramref name="problem"/> at
+        /// <paramref name="theta"/> (one value per random term of the structure <see cref="Fit"/> would give it), unweighted
+        /// and without optimising, on the indicator path or, with <paramref name="denseYardstick"/>, the dense algebra; and
+        /// which algebra was used. For tests that compare the two at one θ (QuantProject DIFFSLOW, rule 2). Null when the
+        /// problem cannot be fitted or the criterion cannot be formed at <paramref name="theta"/>.
+        /// </summary>
+        internal static (double Criterion, double R2, bool Indicator)? CriterionAt(NestedMixedModelProblem problem, int commonColumns,
+            IReadOnlyList<double> theta, bool denseYardstick, bool estimableRandomTermsOnly = false)
+        {
+            ArgumentNullException.ThrowIfNull(problem);
+            ArgumentNullException.ThrowIfNull(theta);
+            var fit = new NestedMixedModelFit(1, Enumerable.Range(0, commonColumns).Select(i => $"c{i}").ToArray());
+            return new FeatureModel(problem, commonColumns, false, FeatureModel.MaxRobustIterations, estimableRandomTermsOnly,
+                denseYardstick).CriterionAt(fit, theta.ToArray());
+        }
+
+        /// <summary>
         /// Moderated contrasts with confidence intervals, as MSstatsTMT 2.20.0 combines moderation with Satterthwaite df,
         /// extended to several condition terms (QuantProject GR-21). Per fitted feature: s² = σ²; its df = the joint
         /// Satterthwaite F df of <paramref name="varianceDfRows"/> (the condition terms); the prior is fitted from (s², df)
@@ -709,6 +726,7 @@ namespace StatisticalModels
             // The indicator path (IndicatorDesign): the common columns, each observation's nuisance level (-1 for the
             // reference) and the response, with their weighted cross-products; the nuisance columns are never formed.
             private bool _indicator;
+            private int[] _rows = Array.Empty<int>();
             private int _n;
             private double[,] _cx = null!;
             private int[] _level = Array.Empty<int>();
@@ -732,14 +750,37 @@ namespace StatisticalModels
                 _denseOnly = denseOnly;
             }
 
-            public void Fit(int f, NestedMixedModelFit fit)
+            /// <summary>
+            /// The criterion and penalised residual sum of squares at <paramref name="theta"/> on this model's algebra (the
+            /// indicator path, or the dense yardstick), unweighted and without optimising: for tests that compare the two
+            /// algebras at one θ. Null when the problem cannot be fitted or the criterion cannot be formed there.
+            /// </summary>
+            public (double Criterion, double R2, bool Indicator)? CriterionAt(NestedMixedModelFit fit, double[] theta)
             {
+                if (!Prepare(0, fit, out _, out var terms)) return null;
+                if (theta.Length != terms.Count)
+                    throw new ArgumentException($"The problem has {terms.Count} random terms but {theta.Length} values were given.",
+                        nameof(theta));
+                var r = Evaluate(theta);
+                return r.Ok ? (r.Criterion, r.R2, _indicator) : null;
+            }
+
+            /// <summary>
+            /// Everything before the optimisation: the observed rows, the status checks (too few observations, rank, too
+            /// few groups), the algebra the feature takes, its random terms and the unweighted cross-products. False, with
+            /// the status set, when the feature cannot be fitted.
+            /// </summary>
+            private bool Prepare(int f, NestedMixedModelFit fit, out RandomStructure structure, out List<string[]> terms)
+            {
+                structure = default;
+                terms = new List<string[]>();
                 var rows = Enumerable.Range(0, _problem.Response.Count).Where(i => double.IsFinite(_problem.Response[i])).ToArray();
+                _rows = rows;
                 _m = rows.Length;
                 fit.ObservedValues[f] = _m;
                 int nuisance = _problem.Nuisance?.GetLength(1) ?? 0;
                 _p = _common + nuisance;
-                if (_m <= _p) { fit.StatusValues[f] = FeatureFitStatus.TooFewObservations; return; }
+                if (_m <= _p) { fit.StatusValues[f] = FeatureFitStatus.TooFewObservations; return false; }
 
                 // An indicator nuisance block that clears the rank screen is fitted without its dense columns
                 // (IndicatorDesign); anything else, or a screen that cannot settle the rank, takes the dense algebra.
@@ -751,7 +792,7 @@ namespace StatisticalModels
                     for (int i = 0; i < _m; i++)
                         for (int j = 0; j < _common; j++) _cx[i, j] = _problem.Common[rows[i], j];
                     var rank = IndicatorDesign.Screen(_cx, _level, _n);
-                    if (rank == IndicatorDesign.Rank.EmptyColumn) { fit.StatusValues[f] = FeatureFitStatus.RankDeficient; return; }
+                    if (rank == IndicatorDesign.Rank.EmptyColumn) { fit.StatusValues[f] = FeatureFitStatus.RankDeficient; return false; }
                     _indicator = rank == IndicatorDesign.Rank.Full;
                 }
                 fit.IndicatorPathValues[f] = _indicator;
@@ -761,19 +802,19 @@ namespace StatisticalModels
                 {
                     var x = Matrix<double>.Build.Dense(_m, _p, (i, j) =>
                         j < _common ? _problem.Common[rows[i], j] : _problem.Nuisance![rows[i], j - _common]);
-                    if (!LinearModel.IsFullRank(x)) { fit.StatusValues[f] = FeatureFitStatus.RankDeficient; return; }
+                    if (!LinearModel.IsFullRank(x)) { fit.StatusValues[f] = FeatureFitStatus.RankDeficient; return false; }
                     _x = x;
                     _y = Vector<double>.Build.Dense(_m, i => _problem.Response[rows[i]]);
                 }
 
-                var (structure, terms) = ChooseStructure(_problem, rows, _estimableOnly);
+                (structure, terms) = ChooseStructure(_problem, rows, _estimableOnly);
                 var columns = new List<int[]>(); // per term: column index (within Z) of each observation
                 var termOfColumn = new List<int>();
                 int q = 0;
                 for (int t = 0; t < terms.Count; t++)
                 {
                     var levels = terms[t].Distinct(StringComparer.Ordinal).OrderBy(s => s, StringComparer.Ordinal).ToList();
-                    if (levels.Count < 2 || levels.Count >= _m) { fit.StatusValues[f] = FeatureFitStatus.TooFewGroups; return; }
+                    if (levels.Count < 2 || levels.Count >= _m) { fit.StatusValues[f] = FeatureFitStatus.TooFewGroups; return false; }
                     var index = levels.Select((l, i) => (l, i)).ToDictionary(z => z.l, z => q + z.i, StringComparer.Ordinal);
                     columns.Add(terms[t].Select(l => index[l]).ToArray());
                     termOfColumn.AddRange(Enumerable.Repeat(t, levels.Count));
@@ -784,6 +825,13 @@ namespace StatisticalModels
                 _columns = columns;
                 _w = Enumerable.Repeat(1.0, _m).ToArray();
                 BuildCrossProducts();
+                return true;
+            }
+
+            public void Fit(int f, NestedMixedModelFit fit)
+            {
+                if (!Prepare(f, fit, out var structure, out var terms)) return;
+                var rows = _rows;
 
                 var theta = Minimise(terms.Count);
                 if (theta is null) { fit.StatusValues[f] = FeatureFitStatus.NotConverged; return; }
