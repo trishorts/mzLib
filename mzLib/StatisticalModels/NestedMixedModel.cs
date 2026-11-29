@@ -184,8 +184,11 @@ namespace StatisticalModels
             RobustConvergedValues = new bool?[features];
             RobustFellBackValues = new bool?[features];
             NuisanceValues = new double[features][];
+            IndicatorPathValues = new bool[features];
         }
 
+        /// <summary>Per feature: whether it was fitted on the indicator path (<see cref="IndicatorDesign"/>), for tests.</summary>
+        internal bool[] IndicatorPathValues { get; }
         internal double[]?[] NuisanceValues { get; }
         internal double[]?[] WeightValues { get; }
         internal int[] RobustIterationsValues { get; }
@@ -481,9 +484,13 @@ namespace StatisticalModels
             return structure;
         }
 
-        /// <summary>As the public overload, with the reweighting round limit set (tests reach the limit with it).</summary>
+        /// <summary>
+        /// As the public overload, with the reweighting round limit set (tests reach the limit with it), and with
+        /// <paramref name="denseYardstick"/> every problem fitted by the dense algebra, as before the indicator path
+        /// (<see cref="IndicatorDesign"/>) existed: the yardstick that path's tests compare against.
+        /// </summary>
         internal static NestedMixedModelFit Fit(IReadOnlyList<NestedMixedModelProblem> problems, IReadOnlyList<string> commonNames,
-            int maxThreads, bool robust, int maxRobustIterations, bool estimableRandomTermsOnly = false)
+            int maxThreads, bool robust, int maxRobustIterations, bool estimableRandomTermsOnly = false, bool denseYardstick = false)
         {
             ArgumentNullException.ThrowIfNull(problems);
             ArgumentNullException.ThrowIfNull(commonNames);
@@ -501,7 +508,8 @@ namespace StatisticalModels
             Parallel.ForEach(Partitioner.Create(0, Math.Max(problems.Count, 1)), options, range =>
             {
                 for (int f = range.Item1; f < Math.Min(range.Item2, problems.Count); f++)
-                    new FeatureModel(problems[f], commonNames.Count, robust, maxRobustIterations, estimableRandomTermsOnly).Fit(f, fit);
+                    new FeatureModel(problems[f], commonNames.Count, robust, maxRobustIterations, estimableRandomTermsOnly,
+                        denseYardstick).Fit(f, fit);
             });
             return fit;
         }
@@ -689,6 +697,7 @@ namespace StatisticalModels
             private readonly bool _robust;
             private readonly int _maxRobustIterations;
             private readonly bool _estimableOnly;
+            private readonly bool _denseOnly;
             private int _m, _p, _q;
             private int[] _termOfColumn = Array.Empty<int>();
             private Matrix<double> _ztz = null!, _ztx = null!, _xtx = null!, _x = null!;
@@ -697,14 +706,30 @@ namespace StatisticalModels
             private double[] _w = Array.Empty<double>();
             private double _sumLogW;
 
+            // The indicator path (IndicatorDesign): the common columns, each observation's nuisance level (-1 for the
+            // reference) and the response, with their weighted cross-products; the nuisance columns are never formed.
+            private bool _indicator;
+            private int _n;
+            private double[,] _cx = null!;
+            private int[] _level = Array.Empty<int>();
+            private double[] _yv = Array.Empty<double>();
+            private double[] _dn = Array.Empty<double>(), _ntwy = Array.Empty<double>(), _ctwy = Array.Empty<double>(),
+                _ztwy = Array.Empty<double>();
+            private double[,] _ctwc = null!, _ctwn = null!, _ztwz = null!, _ztwc = null!, _ztwn = null!, _hn = null!;
+
+            /// <param name="denseOnly">
+            /// Fit every problem by the dense algebra, as before the indicator path existed: the yardstick its tests compare
+            /// against.
+            /// </param>
             public FeatureModel(NestedMixedModelProblem problem, int common, bool robust, int maxRobustIterations,
-                bool estimableOnly = false)
+                bool estimableOnly = false, bool denseOnly = false)
             {
                 _problem = problem;
                 _common = common;
                 _robust = robust;
                 _maxRobustIterations = maxRobustIterations;
                 _estimableOnly = estimableOnly;
+                _denseOnly = denseOnly;
             }
 
             public void Fit(int f, NestedMixedModelFit fit)
@@ -716,10 +741,30 @@ namespace StatisticalModels
                 _p = _common + nuisance;
                 if (_m <= _p) { fit.StatusValues[f] = FeatureFitStatus.TooFewObservations; return; }
 
-                var x = Matrix<double>.Build.Dense(_m, _p, (i, j) =>
-                    j < _common ? _problem.Common[rows[i], j] : _problem.Nuisance![rows[i], j - _common]);
-                if (!LinearModel.IsFullRank(x)) { fit.StatusValues[f] = FeatureFitStatus.RankDeficient; return; }
-                var y = Vector<double>.Build.Dense(_m, i => _problem.Response[rows[i]]);
+                // An indicator nuisance block that clears the rank screen is fitted without its dense columns
+                // (IndicatorDesign); anything else, or a screen that cannot settle the rank, takes the dense algebra.
+                _indicator = !_denseOnly && IndicatorDesign.TryLevels(_problem.Nuisance, rows, out _level);
+                if (_indicator)
+                {
+                    _n = nuisance;
+                    _cx = new double[_m, _common];
+                    for (int i = 0; i < _m; i++)
+                        for (int j = 0; j < _common; j++) _cx[i, j] = _problem.Common[rows[i], j];
+                    var rank = IndicatorDesign.Screen(_cx, _level, _n);
+                    if (rank == IndicatorDesign.Rank.EmptyColumn) { fit.StatusValues[f] = FeatureFitStatus.RankDeficient; return; }
+                    _indicator = rank == IndicatorDesign.Rank.Full;
+                }
+                fit.IndicatorPathValues[f] = _indicator;
+                if (_indicator)
+                    _yv = rows.Select(i => _problem.Response[i]).ToArray();
+                else
+                {
+                    var x = Matrix<double>.Build.Dense(_m, _p, (i, j) =>
+                        j < _common ? _problem.Common[rows[i], j] : _problem.Nuisance![rows[i], j - _common]);
+                    if (!LinearModel.IsFullRank(x)) { fit.StatusValues[f] = FeatureFitStatus.RankDeficient; return; }
+                    _x = x;
+                    _y = Vector<double>.Build.Dense(_m, i => _problem.Response[rows[i]]);
+                }
 
                 var (structure, terms) = ChooseStructure(_problem, rows, _estimableOnly);
                 var columns = new List<int[]>(); // per term: column index (within Z) of each observation
@@ -736,8 +781,6 @@ namespace StatisticalModels
                 }
                 _q = q;
                 _termOfColumn = termOfColumn.ToArray();
-                _x = x;
-                _y = y;
                 _columns = columns;
                 _w = Enumerable.Repeat(1.0, _m).ToArray();
                 BuildCrossProducts();
@@ -919,6 +962,7 @@ namespace StatisticalModels
             /// <summary>Weighted cross-products: Z′WZ, Z′WX, Z′Wy, X′WX, X′Wy, with W = diag(<see cref="_w"/>).</summary>
             private void BuildCrossProducts()
             {
+                if (_indicator) { BuildIndicatorCrossProducts(); return; }
                 if (_q > 0)
                 {
                     _ztz = Matrix<double>.Build.Dense(_q, _q);
@@ -942,6 +986,7 @@ namespace StatisticalModels
             /// <summary>Response residuals y − Xβ − ZΛu, unweighted (lme4's <c>resid</c>, which msqrob2 reweights on).</summary>
             private double[] Residuals(Result r)
             {
+                if (_indicator) return IndicatorResiduals(r);
                 var e = _y - _x * r.Beta!;
                 var residual = new double[_m];
                 for (int i = 0; i < _m; i++)
@@ -955,6 +1000,7 @@ namespace StatisticalModels
 
             private Result Evaluate(double[] theta)
             {
+                if (_indicator) return EvaluateIndicator(theta);
                 if (_q == 0) return EvaluateLeastSquares();
                 try
                 {
@@ -1024,6 +1070,256 @@ namespace StatisticalModels
                 {
                     return default;
                 }
+            }
+
+            /// <summary>
+            /// The indicator path's cross-products: N′WN (each level's summed weight; diagonal, as each observation has
+            /// one level), C′WC, C′WN, N′Wy, C′Wy, and Z′WZ, Z′WC, Z′WN, Z′Wy, accumulated per observation.
+            /// </summary>
+            private void BuildIndicatorCrossProducts()
+            {
+                int c = _common, n = _n, q = _q;
+                _dn = new double[n];
+                _ntwy = new double[n];
+                _ctwy = new double[c];
+                _ctwc = new double[c, c];
+                _ctwn = new double[c, n];
+                _ztwy = new double[q];
+                _ztwz = new double[q, q];
+                _ztwc = new double[q, c];
+                _ztwn = new double[q, n];
+                for (int i = 0; i < _m; i++)
+                {
+                    double wi = _w[i], wy = wi * _yv[i];
+                    int l = _level[i];
+                    if (l >= 0) { _dn[l] += wi; _ntwy[l] += wy; }
+                    for (int a = 0; a < c; a++)
+                    {
+                        double wc = wi * _cx[i, a];
+                        _ctwy[a] += wc * _yv[i];
+                        for (int b = 0; b < c; b++) _ctwc[a, b] += wc * _cx[i, b];
+                        if (l >= 0) _ctwn[a, l] += wc;
+                    }
+                    foreach (var col in _columns)
+                    {
+                        int z = col[i];
+                        _ztwy[z] += wy;
+                        for (int a = 0; a < c; a++) _ztwc[z, a] += wi * _cx[i, a];
+                        if (l >= 0) _ztwn[z, l] += wi;
+                        foreach (var other in _columns) _ztwz[z, other[i]] += wi;
+                    }
+                }
+                _hn = new double[q, n];
+                _sumLogW = _w.Sum(Math.Log);
+            }
+
+            /// <summary><see cref="Residuals"/> on the indicator path.</summary>
+            private double[] IndicatorResiduals(Result r)
+            {
+                var beta = r.Beta!;
+                var residual = new double[_m];
+                for (int i = 0; i < _m; i++)
+                {
+                    double e = _yv[i];
+                    for (int a = 0; a < _common; a++) e -= _cx[i, a] * beta[a];
+                    if (_level[i] >= 0) e -= beta[_common + _level[i]];
+                    foreach (var col in _columns) e -= r.LambdaU![col[i]];
+                    residual[i] = e;
+                }
+                return residual;
+            }
+
+            /// <summary>
+            /// <see cref="Evaluate"/> (and <see cref="EvaluateLeastSquares"/> when there is no random term) on the indicator
+            /// path, without the dense p × p matrix. With M = ΛZ′WZΛ + I = LL′ and H = L⁻¹ΛZ′W[C N y], the matrix the dense
+            /// code factors is A = X′WX − H′H, whose nuisance block A_NN = D − Hn′Hn is diagonal less rank q. So
+            /// A_NN⁻¹ = D⁻¹ + D⁻¹Hn′K⁻¹HnD⁻¹ with K = I − HnD⁻¹Hn′ (Woodbury), det A_NN = det D · det K, and the common block
+            /// follows from the Schur complement S = A_CC − A_CN A_NN⁻¹ A_NC: det A = det A_NN · det S, and the common block of
+            /// A⁻¹, which is all that is read of it, is S⁻¹. Every quantity is the dense code's; only the rounding differs.
+            /// The penalised residual sum of squares is still taken from the residuals, as there.
+            /// </summary>
+            private Result EvaluateIndicator(double[] theta)
+            {
+                int c = _common, n = _n, q = _q;
+                var lambda = new double[q];
+                for (int j = 0; j < q; j++) lambda[j] = theta[_termOfColumn[j]];
+
+                var lm = new double[q, q];
+                double logDetM = 0;
+                var hc = new double[q, c];
+                var hy = new double[q];
+                if (q > 0)
+                {
+                    var mm = new double[q, q];
+                    for (int i = 0; i < q; i++)
+                        for (int j = 0; j < q; j++) mm[i, j] = lambda[i] * _ztwz[i, j] * lambda[j] + (i == j ? 1 : 0);
+                    if (!IndicatorDesign.Cholesky(mm, q, lm, out logDetM)) return default;
+                    for (int i = 0; i < q; i++)
+                    {
+                        double s = lambda[i] * _ztwy[i];
+                        for (int k = 0; k < i; k++) s -= lm[i, k] * hy[k];
+                        hy[i] = s / lm[i, i];
+                        for (int a = 0; a < c; a++)
+                        {
+                            double t = lambda[i] * _ztwc[i, a];
+                            for (int k = 0; k < i; k++) t -= lm[i, k] * hc[k, a];
+                            hc[i, a] = t / lm[i, i];
+                        }
+                        for (int k = 0; k < n; k++) _hn[i, k] = lambda[i] * _ztwn[i, k];
+                        for (int j = 0; j < i; j++)
+                        {
+                            double lij = lm[i, j];
+                            if (lij == 0) continue;
+                            for (int k = 0; k < n; k++) _hn[i, k] -= lij * _hn[j, k];
+                        }
+                        for (int k = 0; k < n; k++) _hn[i, k] /= lm[i, i];
+                    }
+                }
+
+                var dinv = new double[n];
+                double logDetD = 0;
+                for (int k = 0; k < n; k++)
+                {
+                    if (!(_dn[k] > 0)) return default;
+                    dinv[k] = 1 / _dn[k];
+                    logDetD += Math.Log(_dn[k]);
+                }
+                var lk = new double[q, q];
+                double logDetK = 0;
+                if (q > 0)
+                {
+                    var kk = new double[q, q];
+                    for (int a = 0; a < q; a++)
+                        for (int b = 0; b <= a; b++)
+                        {
+                            double s = 0;
+                            for (int k = 0; k < n; k++) s += _hn[a, k] * _hn[b, k] * dinv[k];
+                            kk[a, b] = kk[b, a] = (a == b ? 1 : 0) - s;
+                        }
+                    if (!IndicatorDesign.Cholesky(kk, q, lk, out logDetK)) return default;
+                }
+                double[] SolveNuisance(double[] v)
+                {
+                    var t = new double[n];
+                    for (int k = 0; k < n; k++) t[k] = v[k] * dinv[k];
+                    if (q == 0) return t;
+                    var s = new double[q];
+                    for (int a = 0; a < q; a++)
+                    {
+                        double z = 0;
+                        for (int k = 0; k < n; k++) z += _hn[a, k] * t[k];
+                        s[a] = z;
+                    }
+                    IndicatorDesign.CholeskySolve(lk, q, s);
+                    var back = new double[n];
+                    for (int a = 0; a < q; a++)
+                        for (int k = 0; k < n; k++) back[k] += _hn[a, k] * s[a];
+                    for (int k = 0; k < n; k++) t[k] += dinv[k] * back[k];
+                    return t;
+                }
+
+                // A_CN = C′WN − Hc′Hn, A_CC = C′WC − Hc′Hc, b = X′Wy − H′hy.
+                var acn = new double[c][];
+                for (int a = 0; a < c; a++)
+                {
+                    var row = new double[n];
+                    for (int k = 0; k < n; k++) row[k] = _ctwn[a, k];
+                    for (int i = 0; i < q; i++)
+                    {
+                        double h = hc[i, a];
+                        if (h == 0) continue;
+                        for (int k = 0; k < n; k++) row[k] -= h * _hn[i, k];
+                    }
+                    acn[a] = row;
+                }
+                var bn = new double[n];
+                for (int k = 0; k < n; k++) bn[k] = _ntwy[k];
+                for (int i = 0; i < q; i++)
+                    for (int k = 0; k < n; k++) bn[k] -= _hn[i, k] * hy[i];
+                var bc = new double[c];
+                for (int a = 0; a < c; a++)
+                {
+                    double s = _ctwy[a];
+                    for (int i = 0; i < q; i++) s -= hc[i, a] * hy[i];
+                    bc[a] = s;
+                }
+
+                // S = A_CC − A_CN A_NN⁻¹ A_NC, then β_C = S⁻¹(b_C − A_CN A_NN⁻¹ b_N) and β_N = A_NN⁻¹(b_N − A_NC β_C).
+                var xs = new double[c][];
+                for (int a = 0; a < c; a++) xs[a] = SolveNuisance(acn[a]);
+                var sm = new double[c, c];
+                for (int a = 0; a < c; a++)
+                    for (int b = 0; b <= a; b++)
+                    {
+                        double s = _ctwc[a, b];
+                        for (int i = 0; i < q; i++) s -= hc[i, a] * hc[i, b];
+                        for (int k = 0; k < n; k++) s -= acn[a][k] * xs[b][k];
+                        sm[a, b] = sm[b, a] = s;
+                    }
+                var ls = new double[c, c];
+                if (!IndicatorDesign.Cholesky(sm, c, ls, out double logDetS)) return default;
+                var xb = SolveNuisance(bn);
+                var beta = new double[_p];
+                for (int a = 0; a < c; a++)
+                {
+                    double s = bc[a];
+                    for (int k = 0; k < n; k++) s -= acn[a][k] * xb[k];
+                    beta[a] = s;
+                }
+                var betaC = beta.AsSpan(0, c).ToArray();
+                IndicatorDesign.CholeskySolve(ls, c, betaC);
+                for (int a = 0; a < c; a++) beta[a] = betaC[a];
+                for (int k = 0; k < n; k++)
+                {
+                    double s = xb[k];
+                    for (int a = 0; a < c; a++) s -= xs[a][k] * betaC[a];
+                    beta[c + k] = s;
+                }
+
+                // The penalised residual sum of squares from the residuals, as the dense code takes it.
+                var e = new double[_m];
+                for (int i = 0; i < _m; i++)
+                {
+                    double ei = _yv[i];
+                    for (int a = 0; a < c; a++) ei -= _cx[i, a] * betaC[a];
+                    if (_level[i] >= 0) ei -= beta[c + _level[i]];
+                    e[i] = ei;
+                }
+                double r2 = 0;
+                double[]? lu = null;
+                if (q > 0)
+                {
+                    var u = new double[q];
+                    for (int i = 0; i < _m; i++) foreach (var col in _columns) u[col[i]] += _w[i] * e[i];
+                    for (int j = 0; j < q; j++) u[j] *= lambda[j];
+                    IndicatorDesign.CholeskySolve(lm, q, u);
+                    lu = new double[q];
+                    for (int j = 0; j < q; j++) { r2 += u[j] * u[j]; lu[j] = u[j] * lambda[j]; }
+                    for (int i = 0; i < _m; i++)
+                    {
+                        double ri = e[i];
+                        foreach (var col in _columns) ri -= lu[col[i]];
+                        r2 += _w[i] * ri * ri;
+                    }
+                }
+                else
+                    for (int i = 0; i < _m; i++) r2 += _w[i] * e[i] * e[i];
+                if (!(r2 > 0)) return default;
+                int dfr = _m - _p;
+                double logDetA = logDetD + logDetK + logDetS;
+                double criterion = logDetM + logDetA + dfr * (1 + Math.Log(2 * Math.PI * r2 / dfr)) - _sumLogW;
+                if (!double.IsFinite(criterion)) return default;
+                var inverse = Matrix<double>.Build.Dense(c, c);
+                var unit = new double[c];
+                for (int b = 0; b < c; b++)
+                {
+                    Array.Clear(unit);
+                    unit[b] = 1;
+                    IndicatorDesign.CholeskySolve(ls, c, unit);
+                    for (int a = 0; a < c; a++) inverse[a, b] = unit[a];
+                }
+                return new Result(true, criterion, logDetM, logDetA, r2, Vector<double>.Build.DenseOfArray(beta), inverse,
+                    lu is null ? null : Vector<double>.Build.DenseOfArray(lu));
             }
 
             private double Criterion(double[] theta)
@@ -1172,6 +1468,179 @@ namespace StatisticalModels
                     if (!improved || step.AbsoluteMaximum() < 1e-12) break;
                 }
                 return current;
+            }
+        }
+    }
+
+    /// <summary>
+    /// A design whose nuisance columns are an indicator block (every entry 0 or 1, at most one 1 per row: each observation
+    /// belongs to one level, e.g. one peptide, the reference level having no column), handled without forming the dense
+    /// observation × column matrix or its p × p cross-product (QuantProject gap DIFFSLOW). With P levels and q random
+    /// levels a fit then costs O(P·q²) per criterion evaluation instead of O(P³).
+    /// </summary>
+    internal static class IndicatorDesign
+    {
+        /// <summary>
+        /// The screen's margin on each column's pivot, |R[j,j]| / |column|: it passes only when every column clears
+        /// 1e-3, ten thousand times <see cref="LinearModel.RankTolerance"/>, so that a pass means the dense test passes too
+        /// whatever the rounding of either; anything closer is left to the dense test.
+        /// </summary>
+        internal const double ScreenMargin = 1e-3;
+
+        /// <summary>The screen's verdict on a design's full column rank.</summary>
+        internal enum Rank
+        {
+            /// <summary>Full column rank, every column clear of the dense test's tolerance by <see cref="ScreenMargin"/>.</summary>
+            Full,
+            /// <summary>A nuisance column has no observation: an all-zero column, which the dense test refuses too.</summary>
+            EmptyColumn,
+            /// <summary>Not settled by the screen: the dense test decides.</summary>
+            Unclear,
+        }
+
+        /// <summary>
+        /// Each observation's level: the nuisance column holding its 1, or -1 for none (the reference level). False when
+        /// the columns are not an indicator block (an entry other than 0 or 1, or two 1s in one row).
+        /// </summary>
+        /// <param name="nuisance">[observation, column], or null for none.</param>
+        /// <param name="rows">The observations to read, or null for every row.</param>
+        internal static bool TryLevels(double[,]? nuisance, IReadOnlyList<int>? rows, out int[] level)
+        {
+            int m = rows?.Count ?? nuisance?.GetLength(0) ?? 0;
+            level = new int[m];
+            Array.Fill(level, -1);
+            if (nuisance is null) return true;
+            int n = nuisance.GetLength(1);
+            for (int i = 0; i < m; i++)
+            {
+                int r = rows is null ? i : rows[i];
+                for (int k = 0; k < n; k++)
+                {
+                    double v = nuisance[r, k];
+                    if (v == 0) continue;
+                    if (v != 1 || level[i] >= 0) return false;
+                    level[i] = k;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Whether [<paramref name="common"/> | the indicator columns of <paramref name="level"/>] has full column rank, by
+        /// the Cholesky pivots of its cross-product in the dense test's column order (common first): the common block's
+        /// own, then the nuisance block's Schur complement, a diagonal less a rank-c term, whose pivots follow one by one in
+        /// O(P·c²). Unweighted, as the dense test (<see cref="LinearModel.IsFullRank"/>) is.
+        /// </summary>
+        /// <param name="common">[observation, column], one row per entry of <paramref name="level"/>.</param>
+        /// <param name="level">Each observation's nuisance column, -1 for none.</param>
+        /// <param name="levels">The number of nuisance columns.</param>
+        internal static Rank Screen(double[,] common, int[] level, int levels)
+        {
+            int m = level.Length, c = common.GetLength(1);
+            var count = new double[levels];
+            var ctc = new double[c, c];
+            var ctn = new double[c, levels];
+            for (int i = 0; i < m; i++)
+            {
+                int l = level[i];
+                if (l >= 0) count[l]++;
+                for (int a = 0; a < c; a++)
+                {
+                    double x = common[i, a];
+                    if (!double.IsFinite(x)) return Rank.Unclear; // the dense test refuses it, with its own message
+                    if (x == 0) continue;
+                    for (int b = 0; b < c; b++) ctc[a, b] += x * common[i, b];
+                    if (l >= 0) ctn[a, l] += x;
+                }
+            }
+            for (int k = 0; k < levels; k++)
+                if (count[k] == 0) return Rank.EmptyColumn;
+
+            double margin2 = ScreenMargin * ScreenMargin;
+            // The common block: Cholesky of C′C, upper factor R (C′C = R′R), each pivot against its column's squared length.
+            var r = new double[c, c];
+            for (int j = 0; j < c; j++)
+            {
+                double pivot = ctc[j, j];
+                for (int k = 0; k < j; k++) pivot -= r[k, j] * r[k, j];
+                if (!(ctc[j, j] > 0 && pivot > margin2 * ctc[j, j])) return Rank.Unclear;
+                r[j, j] = Math.Sqrt(pivot);
+                for (int l = j + 1; l < c; l++)
+                {
+                    double s = ctc[j, l];
+                    for (int k = 0; k < j; k++) s -= r[k, j] * r[k, l];
+                    r[j, l] = s / r[j, j];
+                }
+            }
+            // The nuisance block: D − VV′ with D the counts and v_k = R′⁻¹(C′N)_k; eliminating level k leaves the rest as
+            // D − V G V′, G = G + (Gv_k)(Gv_k)′ / pivot_k, so each pivot is D_k − v_k′ G v_k.
+            var g = new double[c, c];
+            for (int a = 0; a < c; a++) g[a, a] = 1;
+            var v = new double[c];
+            var gv = new double[c];
+            for (int k = 0; k < levels; k++)
+            {
+                for (int a = 0; a < c; a++)
+                {
+                    double s = ctn[a, k];
+                    for (int b = 0; b < a; b++) s -= r[b, a] * v[b];
+                    v[a] = s / r[a, a];
+                }
+                double vgv = 0;
+                for (int a = 0; a < c; a++)
+                {
+                    double s = 0;
+                    for (int b = 0; b < c; b++) s += g[a, b] * v[b];
+                    gv[a] = s;
+                    vgv += v[a] * s;
+                }
+                double pivot = count[k] - vgv;
+                if (!(pivot > margin2 * count[k])) return Rank.Unclear;
+                for (int a = 0; a < c; a++)
+                    for (int b = 0; b < c; b++) g[a, b] += gv[a] * gv[b] / pivot;
+            }
+            return Rank.Full;
+        }
+
+        /// <summary>
+        /// The lower Cholesky factor of the leading <paramref name="n"/> × <paramref name="n"/> block of
+        /// <paramref name="a"/> into <paramref name="l"/>, and ln det; false when it is not positive definite.
+        /// </summary>
+        internal static bool Cholesky(double[,] a, int n, double[,] l, out double logDet)
+        {
+            logDet = 0;
+            for (int j = 0; j < n; j++)
+            {
+                double d = a[j, j];
+                for (int k = 0; k < j; k++) d -= l[j, k] * l[j, k];
+                if (!(d > 0) || !double.IsFinite(d)) return false;
+                double ljj = Math.Sqrt(d);
+                l[j, j] = ljj;
+                logDet += 2 * Math.Log(ljj);
+                for (int i = j + 1; i < n; i++)
+                {
+                    double s = a[i, j];
+                    for (int k = 0; k < j; k++) s -= l[i, k] * l[j, k];
+                    l[i, j] = s / ljj;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Solves L L′ x = b in place, L the lower factor of <see cref="Cholesky"/>.</summary>
+        internal static void CholeskySolve(double[,] l, int n, double[] b)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                double s = b[i];
+                for (int k = 0; k < i; k++) s -= l[i, k] * b[k];
+                b[i] = s / l[i, i];
+            }
+            for (int i = n - 1; i >= 0; i--)
+            {
+                double s = b[i];
+                for (int k = i + 1; k < n; k++) s -= l[k, i] * b[k];
+                b[i] = s / l[i, i];
             }
         }
     }

@@ -83,13 +83,33 @@ internal sealed class FeatureDesign
             throw new ArgumentException($"The nuisance columns have {nuisance.GetLength(0)} rows but there are {n} observations.",
                 nameof(nuisance));
 
+        var terms = commonTerms.Concat(Enumerable.Repeat(nuisanceTerm, q)).ToArray();
+
+        // An indicator nuisance block (each observation one peptide) whose rank the screen settles keeps every column
+        // without forming the dense observation x column matrix (QuantProject gap DIFFSLOW); the dense test below decides
+        // anything else, with exactly its old behaviour.
+        if (n > 0 && n >= p + q && IndicatorDesign.TryLevels(nuisance, null, out var level)
+            && IndicatorDesign.Screen(common, level, q) == IndicatorDesign.Rank.Full)
+        {
+            var columnLengths = new double[p + q];
+            for (int j = 0; j < p; j++)
+            {
+                double s = 0;
+                for (int i = 0; i < n; i++) s += common[i, j] * common[i, j];
+                columnLengths[j] = s > 0 ? Math.Sqrt(s) : 1;
+            }
+            foreach (int l in level)
+                if (l >= 0) columnLengths[p + l]++;
+            for (int j = p; j < p + q; j++) columnLengths[j] = Math.Sqrt(columnLengths[j]);
+            return new FeatureDesign(p, q, Enumerable.Range(0, p + q).ToArray(), columnLengths, null, terms);
+        }
+
         var matrix = new double[n, p + q];
         for (int i = 0; i < n; i++)
         {
             for (int j = 0; j < p; j++) matrix[i, j] = common[i, j];
             for (int j = 0; j < q; j++) matrix[i, p + j] = nuisance![i, j];
         }
-        var terms = commonTerms.Concat(Enumerable.Repeat(nuisanceTerm, q)).ToArray();
         IReadOnlyList<int> kept = n > 0 && LinearModel.HasFullColumnRank(matrix)
             ? Enumerable.Range(0, p + q).ToArray()
             : AnalysisDesign.KeptColumns(matrix);
