@@ -157,6 +157,7 @@ PP   Anywhere.
 MT   Common Biological
 DI   HCD:169.110323533
 CF   C4 H6 O2
+DR   Unimod; 1849.
 //
 ID   Malonylation
 TG   K
