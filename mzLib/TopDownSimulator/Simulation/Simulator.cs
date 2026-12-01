@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using MassSpectrometry;
 using Readers;
@@ -110,16 +111,31 @@ public sealed class Simulator
         string outputPath,
         ScanReductionOptions? reduction = null,
         bool writeIndexed = true,
-        bool writeGroundTruthSidecar = true)
+        bool writeGroundTruthSidecar = true,
+        NoiseModel? noise = null)
     {
         if (string.IsNullOrWhiteSpace(outputPath))
             throw new ArgumentException("An output path is required.", nameof(outputPath));
 
         var simulation = SimulateCentroided(proteoforms, minCharge, maxCharge, widthModel, scanTimes);
 
+        // With noise, label the clean centroids first and let the noise model carry the labels through
+        // (it rescales signal peaks and adds unlabelled noise peaks); the floor then applies to the noisy scans.
+        var preReduction = simulation.Scans;
+        IReadOnlyList<LabeledPeak>? noisyLabels = null;
+        if (noise is not null)
+        {
+            var allScanNumbers = new int[preReduction.Length];
+            for (int s = 0; s < preReduction.Length; s++)
+                allScanNumbers[s] = preReduction[s].OneBasedScanNumber;
+            var cleanLabels = PeakTruth.Label(proteoforms, minCharge, maxCharge, widthModel, simulation.Grid, allScanNumbers,
+                intensityFloor: 0, minShare: 0.001);
+            (preReduction, noisyLabels) = NoiseModel.Apply(preReduction, cleanLabels, noise);
+        }
+
         reduction ??= new ScanReductionOptions();
-        double floor = SimulatedScanReducer.ComputeFloor(simulation.Scans, reduction);
-        var scans = SimulatedScanReducer.Reduce(simulation.Scans, reduction);
+        double floor = SimulatedScanReducer.ComputeFloor(preReduction, reduction);
+        var scans = SimulatedScanReducer.Reduce(preReduction, reduction);
         var file = _scanBuilder.BuildMsDataFile(scans);
 
         MzmlMethods.CreateAndWriteMyMzmlWithCalibratedSpectra(file, outputPath, writeIndexed);
@@ -150,8 +166,10 @@ public sealed class Simulator
             featureCount = features.Length;
 
             // Per-peak truth for every centroid that was written: species, charge, isotopologue, share.
-            var labels = PeakTruth.Label(proteoforms, minCharge, maxCharge, widthModel, simulation.Grid, scanNumbers,
-                intensityFloor: floor, minShare: 0.001);
+            var labels = noisyLabels is null
+                ? PeakTruth.Label(proteoforms, minCharge, maxCharge, widthModel, simulation.Grid, scanNumbers,
+                    intensityFloor: floor, minShare: 0.001)
+                : noisyLabels.Where(l => l.Intensity >= floor && l.Intensity > 0).ToList();
             peakTruthPath = Path.ChangeExtension(outputPath, ".peaks.tsv");
             PeakTruth.Write(labels, peakTruthPath);
         }
