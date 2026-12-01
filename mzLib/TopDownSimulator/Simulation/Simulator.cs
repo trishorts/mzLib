@@ -112,25 +112,45 @@ public sealed class Simulator
         ScanReductionOptions? reduction = null,
         bool writeIndexed = true,
         bool writeGroundTruthSidecar = true,
-        NoiseModel? noise = null)
+        NoiseModel? noise = null,
+        SimulationRendering rendering = SimulationRendering.ExactCentroids,
+        int pointsPerSigma = 5)
     {
         if (string.IsNullOrWhiteSpace(outputPath))
             throw new ArgumentException("An output path is required.", nameof(outputPath));
 
-        var simulation = SimulateCentroided(proteoforms, minCharge, maxCharge, widthModel, scanTimes);
+        // Centroids either exactly at each isotopologue or picked from a rendered profile (where isotopologues
+        // closer than the peak width merge). The picked path labels its peaks as it picks them.
+        MsDataScan[] preReduction;
+        RasterizedScanGrid grid;
+        IReadOnlyList<LabeledPeak>? noisyLabels = null;
+        if (rendering == SimulationRendering.ProfileCentroided)
+        {
+            var picked = ProfileCentroider.SimulatePicked(proteoforms, minCharge, maxCharge, widthModel, scanTimes, pointsPerSigma);
+            preReduction = picked.Scans;
+            grid = picked.Profile;
+            noisyLabels = picked.Labels;
+        }
+        else
+        {
+            var simulation = SimulateCentroided(proteoforms, minCharge, maxCharge, widthModel, scanTimes);
+            preReduction = simulation.Scans;
+            grid = simulation.Grid;
+        }
 
         // With noise, label the clean centroids first and let the noise model carry the labels through
         // (it rescales signal peaks and adds unlabelled noise peaks); the floor then applies to the noisy scans.
-        var preReduction = simulation.Scans;
-        IReadOnlyList<LabeledPeak>? noisyLabels = null;
         if (noise is not null)
         {
-            var allScanNumbers = new int[preReduction.Length];
-            for (int s = 0; s < preReduction.Length; s++)
-                allScanNumbers[s] = preReduction[s].OneBasedScanNumber;
-            var cleanLabels = PeakTruth.Label(proteoforms, minCharge, maxCharge, widthModel, simulation.Grid, allScanNumbers,
-                intensityFloor: 0, minShare: 0.001);
-            (preReduction, noisyLabels) = NoiseModel.Apply(preReduction, cleanLabels, noise);
+            if (noisyLabels is null)
+            {
+                var allScanNumbers = new int[preReduction.Length];
+                for (int s = 0; s < preReduction.Length; s++)
+                    allScanNumbers[s] = preReduction[s].OneBasedScanNumber;
+                noisyLabels = PeakTruth.Label(proteoforms, minCharge, maxCharge, widthModel, grid, allScanNumbers,
+                    intensityFloor: 0, minShare: 0.001);
+            }
+            (preReduction, noisyLabels) = NoiseModel.Apply(preReduction, noisyLabels, noise);
         }
 
         reduction ??= new ScanReductionOptions();
@@ -159,7 +179,7 @@ public sealed class Simulator
 
             var features = FeatureGroundTruth.Build(
                 proteoforms, minCharge, maxCharge, widthModel,
-                simulation.Grid.ScanTimes, scanNumbers, simulation.Grid.MzGrid, floor);
+                grid.ScanTimes, scanNumbers, grid.MzGrid, floor);
 
             featurePath = Path.ChangeExtension(outputPath, ".features.tsv");
             FeatureGroundTruth.Write(features, featurePath);
@@ -167,7 +187,7 @@ public sealed class Simulator
 
             // Per-peak truth for every centroid that was written: species, charge, isotopologue, share.
             var labels = noisyLabels is null
-                ? PeakTruth.Label(proteoforms, minCharge, maxCharge, widthModel, simulation.Grid, scanNumbers,
+                ? PeakTruth.Label(proteoforms, minCharge, maxCharge, widthModel, grid, scanNumbers,
                     intensityFloor: floor, minShare: 0.001)
                 : noisyLabels.Where(l => l.Intensity >= floor && l.Intensity > 0).ToList();
             peakTruthPath = Path.ChangeExtension(outputPath, ".peaks.tsv");
