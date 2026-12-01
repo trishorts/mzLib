@@ -22,7 +22,8 @@ public sealed record SimulationExportResult(
     int ScanCount,
     int PeakCount,
     string? FeatureGroundTruthPath = null,
-    int FeatureCount = 0);
+    int FeatureCount = 0,
+    string? PeakTruthPath = null);
 
 /// <summary>
 /// High-level Phase 5 entrypoint for simulating synthetic MS1 data and writing it as mzML.
@@ -129,6 +130,7 @@ public sealed class Simulator
 
         string? groundTruthPath = null;
         string? featurePath = null;
+        string? peakTruthPath = null;
         int featureCount = 0;
         if (writeGroundTruthSidecar)
         {
@@ -146,9 +148,15 @@ public sealed class Simulator
             featurePath = Path.ChangeExtension(outputPath, ".features.tsv");
             FeatureGroundTruth.Write(features, featurePath);
             featureCount = features.Length;
+
+            // Per-peak truth for every centroid that was written: species, charge, isotopologue, share.
+            var labels = PeakTruth.Label(proteoforms, minCharge, maxCharge, widthModel, simulation.Grid, scanNumbers,
+                intensityFloor: floor, minShare: 0.001);
+            peakTruthPath = Path.ChangeExtension(outputPath, ".peaks.tsv");
+            PeakTruth.Write(labels, peakTruthPath);
         }
 
-        return new SimulationExportResult(outputPath, groundTruthPath, scans.Length, peakCount, featurePath, featureCount);
+        return new SimulationExportResult(outputPath, groundTruthPath, scans.Length, peakCount, featurePath, featureCount, peakTruthPath);
     }
 
     public SimulationExportResult WriteMzml(
