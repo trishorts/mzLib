@@ -35,7 +35,8 @@ namespace Test.StatisticalModels;
 public class NestedMixedModelIndicatorTests
 {
     private static readonly string[] Names = { "intercept", "group" };
-    private const int RoundLimit = 100;
+    /// <summary>The shipped reweighting round limit (QuantProject ROBUSTSTAB: 1,000).</summary>
+    private const int RoundLimit = 1000;
 
     /// <summary>
     /// A seeded protein: <paramref name="peptides"/> peptides in 8 samples (4 per group); log2 = 20 + peptide + 0.6·group
@@ -147,11 +148,11 @@ public class NestedMixedModelIndicatorTests
     }
 
     /// <summary>The differences of <paramref name="fit"/> from <paramref name="dense"/>, asserted to rule 2 when asked.</summary>
-    private static Largest Compare(NestedMixedModelFit fit, NestedMixedModelFit dense, int features, bool assert)
+    private static Largest Compare(NestedMixedModelFit fit, NestedMixedModelFit dense, int features, bool assert, int? common = null)
     {
         var fast = fit;
         var largest = new Largest();
-        int p = Names.Length;
+        int p = common ?? Names.Length;
         void That(double value, double limit, string what)
         {
             if (assert) Assert.That(value, Is.LessThanOrEqualTo(limit), what);
@@ -168,6 +169,13 @@ public class NestedMixedModelIndicatorTests
                 Assert.That(fast.Status[f], Is.EqualTo(dense.Status[f]), $"feature {f}: status");
                 Assert.That(fast.RobustConverged[f], Is.EqualTo(dense.RobustConverged[f]), $"feature {f}: robust converged");
                 Assert.That(fast.RobustFellBack[f], Is.EqualTo(dense.RobustFellBack[f]), $"feature {f}: robust fell back");
+                // ROBUSTSTAB's rules are the same on both paths: the random structure (a term left out at w <= 0), the
+                // within-level df, no reweighting at w <= 4, and a degenerate settled point falling back.
+                Assert.That(fast.Structure[f], Is.EqualTo(dense.Structure[f]), $"feature {f}: random structure");
+                Assert.That(fast.WithinLevelDf[f], Is.EqualTo(dense.WithinLevelDf[f]), $"feature {f}: within-level df");
+                Assert.That(fast.TermLeftOutAtWithinLevelDf[f], Is.EqualTo(dense.TermLeftOutAtWithinLevelDf[f]), $"feature {f}: term left out");
+                Assert.That(fast.RobustApplied[f], Is.EqualTo(dense.RobustApplied[f]), $"feature {f}: reweighted");
+                Assert.That(fast.RobustDegenerate[f], Is.EqualTo(dense.RobustDegenerate[f]), $"feature {f}: degenerate point");
             }
             int rounds = Math.Abs(fast.RobustIterations[f] - dense.RobustIterations[f]);
             That(rounds, 1, $"feature {f}: robust rounds");
@@ -321,6 +329,56 @@ public class NestedMixedModelIndicatorTests
     {
         var (fast, reversed) = AssertSameFits(new[] { Titin() }, robust: false);
         TestContext.Out.WriteLine($"RULE2\ttitin400\tSample\tFalse\tfast vs dense: {fast}\tdense reversed vs dense: {reversed}");
+    }
+
+    /// <summary>
+    /// ROBUSTSTAB's rules on the indicator path: RobustStabilityTests' 16 runner problems, fitted robustly with only
+    /// estimable terms as the runner fits them, take every decision the dense yardstick takes (structure, within-level
+    /// df, a term left out, reweighted, settled, degenerate, fell back): seven least-squares fits at w &lt;= 0 (six not
+    /// reweighted), two slow reweightings and seven that settle on a degenerate point and fall back. Their numbers are held
+    /// to ROBUSTSTAB's row-order limits, not rule 2's: on the degenerate ones the dense yardstick against itself, rows
+    /// reversed, is up to 10 rounds and 9.5e-8 in σ² apart (P84089), so the two algebras cannot be held tighter. Rounds are
+    /// compared only for fits that did not fall back.
+    /// </summary>
+    [TestCase("Q9HAD4")]
+    [TestCase("Q9BSJ6")]
+    [TestCase("Q92544")]
+    [TestCase("Q8BPE4")]
+    [TestCase("Q6L8Q7")]
+    [TestCase("Q9H0H0")]
+    [TestCase("Q6P566")]
+    [TestCase("Q15323")]
+    [TestCase("P50990")]
+    [TestCase("Q9JJA4")]
+    [TestCase("O88876")]
+    [TestCase("Q64735")]
+    [TestCase("Q3UTJ2-2")]
+    [TestCase("A7RDN6")]
+    [TestCase("P84089")]
+    [TestCase("Q3TVA9")]
+    public void OnTheRobustStabilityProblemsTheIndicatorPathEqualsTheDenseYardstick(string feature)
+    {
+        var (problem, common) = RobustStabilityTests.Load(feature, reverse: false);
+        var names = Enumerable.Range(0, common).Select(j => "c" + j).ToList();
+        var fast = NestedMixedModel.Fit(new[] { problem }, names, 1, true, RoundLimit, estimableRandomTermsOnly: true);
+        var dense = NestedMixedModel.Fit(new[] { problem }, names, 1, true, RoundLimit, estimableRandomTermsOnly: true,
+            denseYardstick: true);
+        Assert.That(fast.IndicatorPathValues[0], Is.True, "the fast fit takes the indicator path");
+        Assert.That(fast.Status[0], Is.EqualTo(dense.Status[0]), "status");
+        Assert.That(fast.Structure[0], Is.EqualTo(dense.Structure[0]), "random structure");
+        Assert.That(fast.WithinLevelDf[0], Is.EqualTo(dense.WithinLevelDf[0]), "within-level df");
+        Assert.That(fast.TermLeftOutAtWithinLevelDf[0], Is.EqualTo(dense.TermLeftOutAtWithinLevelDf[0]), "term left out");
+        Assert.That(fast.RobustApplied[0], Is.EqualTo(dense.RobustApplied[0]), "reweighted");
+        Assert.That(fast.RobustConverged[0], Is.EqualTo(dense.RobustConverged[0]), "settled");
+        Assert.That(fast.RobustDegenerate[0], Is.EqualTo(dense.RobustDegenerate[0]), "degenerate point");
+        Assert.That(fast.RobustFellBack[0], Is.EqualTo(dense.RobustFellBack[0]), "fell back");
+        var largest = Compare(fast, dense, 1, assert: false, common);
+        if (dense.RobustFellBack[0] != true) Assert.That(largest.Rounds, Is.LessThanOrEqualTo(1), "robust rounds");
+        Assert.That(largest.Coefficient, Is.LessThanOrEqualTo(1e-7), "coefficients");
+        Assert.That(largest.Sigma2, Is.LessThanOrEqualTo(1e-4), "sigma2");
+        Assert.That(largest.Unscaled, Is.LessThanOrEqualTo(1e-4), "unscaled covariance");
+        Assert.That(largest.Df, Is.LessThanOrEqualTo(1e-4), "Satterthwaite df");
+        TestContext.Out.WriteLine($"ROBUSTSTAB	{feature}	fast vs dense: {largest}");
     }
 
     [Explicit("The robust dense yardstick on 400 peptides takes minutes; run by hand, reported in the PR.")]

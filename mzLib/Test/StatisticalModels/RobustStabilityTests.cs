@@ -202,7 +202,7 @@ public class RobustStabilityTests
     }
 
     /// <summary>A dumped problem, in its own row order or reversed, and its number of common columns.</summary>
-    private static (NestedMixedModelProblem Problem, int Common) Load(string feature, bool reverse)
+    internal static (NestedMixedModelProblem Problem, int Common) Load(string feature, bool reverse)
     {
         var lines = File.ReadAllLines(Path.Combine(TestContext.CurrentContext.TestDirectory, "StatisticalModels", "ReferenceData",
                 $"robuststab_{feature}.tsv"))
