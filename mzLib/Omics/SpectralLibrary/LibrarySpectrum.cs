@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Text;
 using Chemistry;
 using Easy.Common.Extensions;
@@ -8,16 +8,26 @@ using Omics.Fragmentation;
 
 namespace Omics.SpectrumMatch
 {
-    public class LibrarySpectrum : MzSpectrum
+    public class LibrarySpectrum : MzSpectrum, IEquatable<LibrarySpectrum>
     {
         public string Sequence { get; set; }
         public double? RetentionTime { get; set; }
+
+        /// <summary>
+        /// The scale <see cref="RetentionTime"/> is on, when its source says: true for iRT, false for minutes in
+        /// one run, null when not known. An <c>.msp</c> reader sets it from the key it read (<c>iRT=</c> or
+        /// <c>RT=</c>); a spectrum read from an <c>.msl</c> takes it from the entry. <see cref="ToString"/>
+        /// writes <c>iRT=</c> when it is true and <c>RT=</c> otherwise, so an <c>.msp</c> written from iRT
+        /// times says so. It is not part of <see cref="Equals(LibrarySpectrum)"/>.
+        /// </summary>
+        public bool? RetentionTimeIsIrt { get; set; }
+
         public double PrecursorMz { get; set; }
         public int ChargeState { get; set; }
         public List<MatchedFragmentIon> MatchedFragmentIons { get; set; }
         public bool IsDecoy { get; set; }
 
-        public virtual string Name => Sequence + "/" + ChargeState;
+        public virtual string Name => Sequence + "/" + ChargeState.ToString(CultureInfo.InvariantCulture);
 
         public LibrarySpectrum(string sequence, double precursorMz, int chargeState, List<MatchedFragmentIon> peaks, double? rt, bool isDecoy = false) 
             : base(peaks.Select(p => p.Mz).ToArray(), peaks.Select(p => p.Intensity).ToArray(), false)
@@ -34,7 +44,6 @@ namespace Omics.SpectrumMatch
         /// <summary>
         /// This function enables the spectrum angle to be computed between an individual experimental spectrum and the loaded library spectrum within MetaDraw
         /// </summary>
-        /// <param name="librarySpectrum"></param>
         /// <returns></returns>
         public string CalculateSpectralAngleOnTheFly(List<MatchedFragmentIon> spectrumMatchFragments)
         {
@@ -63,10 +72,13 @@ namespace Omics.SpectrumMatch
         {
             StringBuilder spectrum = new StringBuilder();
             spectrum.Append("Name: " + Name);
-            spectrum.Append("\nMW: " + PrecursorMz);
+            spectrum.Append("\nMW: " + PrecursorMz.ToString(CultureInfo.InvariantCulture));
             spectrum.Append("\nComment: ");
-            spectrum.Append("Parent=" + PrecursorMz);
-            spectrum.Append(" RT=" + RetentionTime);
+            spectrum.Append("Parent=" + PrecursorMz.ToString(CultureInfo.InvariantCulture));
+            if (RetentionTime.HasValue)
+            {
+                spectrum.Append((RetentionTimeIsIrt == true ? " iRT=" : " RT=") + RetentionTime.Value.ToString(CultureInfo.InvariantCulture));
+            }
             spectrum.Append("\nNum peaks: " + MatchedFragmentIons.Count);
 
             double maxIntensity = MatchedFragmentIons.Select(b => b.Intensity).Max();
@@ -78,13 +90,13 @@ namespace Omics.SpectrumMatch
                 string neutralLoss = null;
                 if (matchedIon.NeutralTheoreticalProduct.NeutralLoss != 0)
                 {
-                    neutralLoss = "-" + matchedIon.NeutralTheoreticalProduct.NeutralLoss;
+                    neutralLoss = "-" + matchedIon.NeutralTheoreticalProduct.NeutralLoss.ToString(CultureInfo.InvariantCulture);
                 }
 
-                spectrum.Append("\n" + matchedIon.Mz + "\t" + intensityFraction + "\t" + "\"" +
+                spectrum.Append("\n" + matchedIon.Mz.ToString(CultureInfo.InvariantCulture) + "\t" + intensityFraction.ToString(CultureInfo.InvariantCulture) + "\t" + "\"" +
                     matchedIon.NeutralTheoreticalProduct.ProductType.ToString() +
                     matchedIon.NeutralTheoreticalProduct.FragmentNumber.ToString() + "^" +
-                    matchedIon.Charge + neutralLoss + "/" + 0 + "ppm" + "\"");
+                    matchedIon.Charge.ToString(CultureInfo.InvariantCulture) + neutralLoss + "/" + 0 + "ppm" + "\"");
             }
 
             return spectrum.ToString();
@@ -107,6 +119,38 @@ namespace Omics.SpectrumMatch
                 }
             }
             return decoyFragmentIons;
+        }
+
+        public bool Equals(LibrarySpectrum? other)
+        {
+            if (other is null) return false;
+            if (ReferenceEquals(this, other)) return true;
+            if (other.GetType() != GetType()) return false;
+            return base.Equals(other) && Sequence == other.Sequence && Nullable.Equals(RetentionTime, other.RetentionTime) && PrecursorMz.Equals(other.PrecursorMz) && ChargeState == other.ChargeState && MatchedFragmentIons.SequenceEqual(other.MatchedFragmentIons) && IsDecoy == other.IsDecoy;
+        }
+
+        public override bool Equals(object? obj)
+        {
+            if (obj is null) return false;
+            if (ReferenceEquals(this, obj)) return true;
+            if (obj.GetType() != GetType()) return false;
+            return Equals((LibrarySpectrum)obj);
+        }
+
+        public override int GetHashCode()
+        {
+            var hash = new HashCode();
+            hash.Add(base.GetHashCode());
+            hash.Add(Sequence);
+            hash.Add(RetentionTime);
+            hash.Add(PrecursorMz);
+            hash.Add(ChargeState);
+            hash.Add(IsDecoy);
+            foreach (var ion in MatchedFragmentIons)
+            {
+                hash.Add(ion);
+            }
+            return hash.ToHashCode();
         }
     }
 }

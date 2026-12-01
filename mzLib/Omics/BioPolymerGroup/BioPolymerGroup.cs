@@ -1,5 +1,6 @@
 ﻿using Easy.Common.Extensions;
 using MassSpectrometry;
+using MzLibUtil;
 using Omics.Modifications;
 using Omics.SpectralMatch;
 using System.Text;
@@ -17,27 +18,18 @@ namespace Omics.BioPolymerGroup
     ///   <item><description>Quantification support for label-free (spectral counting) and isobaric (TMT/iTRAQ) methods</description></item>
     ///   <item><description>Modification occupancy statistics</description></item>
     ///   <item><description>FDR calculation support via cumulative target/decoy counting</description></item>
-    ///   <item><description>Tab-separated output formatting for results files</description></item>
     /// </list>
-    /// 
+    ///
+    /// TSV output is defined by <see cref="BioPolymerGroupTsvSchema"/> and rendered by
+    /// <see cref="TsvWriter"/>. The compatibility members <see cref="GetTabSeparatedHeader"/> and
+    /// <see cref="ToString"/> delegate to a schema built from this group alone. A writer rendering a
+    /// whole file should instead build one schema from every group, because the quantification
+    /// columns depend on the complete dataset and every row must use the same schema.
+    ///
     /// Fragment-level coverage is only calculated when PSMs implement <see cref="IHasSequenceCoverageFromFragments"/>.
     /// </summary>
     public class BioPolymerGroup : IBioPolymerGroup
     {
-        /// <summary>
-        /// Maximum length for string fields in output. Strings exceeding this length will be truncated.
-        /// 
-        /// Default is 32,000 characters, which is slightly below Excel's cell limit of 32,767 characters.
-        /// This ensures output files can be opened in Excel without data truncation or corruption.
-        /// Set to 0 or negative to disable truncation (useful for programmatic processing where 
-        /// Excel compatibility is not required).
-        /// </summary>
-        /// <remarks>
-        /// Excel specification: A cell can contain up to 32,767 characters.
-        /// See: https://support.microsoft.com/en-us/office/excel-specifications-and-limits
-        /// </remarks>
-        public static int MaxStringLength { get; set; } = 32000;
-
         /// <summary>
         /// Creates a new biopolymer group from the specified biopolymers and identified sequences.
         /// </summary>
@@ -47,8 +39,13 @@ namespace Omics.BioPolymerGroup
         /// including sequences shared with other groups.</param>
         /// <param name="uniqueBioPolymersWithSetMods">Sequences with modifications that are unique to this group
         /// and not shared with any other biopolymer group.</param>
+        /// <param name="groupType">Identifies the type of biopolymer in this group, which determines the modification
+        /// occupancy calculation strategy used by <see cref="PopulateSampleGroupResults"/>.
+        /// <see cref="BioPolymerGroupType.Parent"/> uses parent(typically protein)-level coordinates;
+        /// <see cref="BioPolymerGroupType.DigestionProduct"/> uses
+        /// digestion-product-local coordinates (typically peptide positions).</param>
         public BioPolymerGroup(HashSet<IBioPolymer> bioPolymers, HashSet<IBioPolymerWithSetMods> bioPolymersWithSetMods,
-            HashSet<IBioPolymerWithSetMods> uniqueBioPolymersWithSetMods)
+            HashSet<IBioPolymerWithSetMods> uniqueBioPolymersWithSetMods, BioPolymerGroupType groupType = BioPolymerGroupType.Parent)
         {
             BioPolymers = bioPolymers;
             ListOfBioPolymersOrderedByAccession = BioPolymers.OrderBy(p => p.Accession).ToList();
@@ -59,12 +56,22 @@ namespace Omics.BioPolymerGroup
             BioPolymerGroupScore = 0;
             BestBioPolymerWithSetModsScore = 0;
             QValue = 0;
+            GroupType = groupType;
+            SetFlagsFromMembers();
+        }
+
+        /// <summary>
+        /// Sets <see cref="IsDecoy"/>, <see cref="IsContaminant"/> and <see cref="IsEntrapment"/> from
+        /// <see cref="BioPolymers"/>: each is true if any member is.
+        /// </summary>
+        private void SetFlagsFromMembers()
+        {
             IsDecoy = false;
             IsContaminant = false;
             IsEntrapment = false;
 
             // if any of the biopolymers in the group are decoys, the group is a decoy
-            foreach (var bioPolymer in bioPolymers)
+            foreach (var bioPolymer in BioPolymers)
             {
                 if (bioPolymer.IsDecoy)
                 {
@@ -94,23 +101,51 @@ namespace Omics.BioPolymerGroup
         /// <summary>
         /// True if this group contains any decoy biopolymers, used for FDR estimation.
         /// </summary>
-        public bool IsDecoy { get; }
+        public bool IsDecoy { get; private set; }
 
         /// <summary>
         /// True if this group contains any biopolymers marked as contaminants.
         /// </summary>
-        public bool IsContaminant { get; }
+        public bool IsContaminant { get; private set; }
 
         /// <summary>
         /// True if this group contains any biopolymers marked as entrapment proteins.
         /// </summary>
-        public bool IsEntrapment { get; }
+        public bool IsEntrapment { get; private set; }
 
         /// <summary>
         /// List of samples that contribute quantification data for this group.
         /// Supports both <see cref="SpectraFileInfo"/> (label-free) and <see cref="IsobaricQuantSampleInfo"/> (TMT/iTRAQ).
+        /// Setting this property invalidates <see cref="SampleGroupResults"/>, which will be 
+        /// re-populated on the next call to <see cref="PopulateSampleGroupResults"/>.
         /// </summary>
-        public List<ISampleInfo> SamplesForQuantification { get; set; }
+        private List<ISampleInfo>? _samplesForQuantification;
+        public List<ISampleInfo>? SamplesForQuantification
+        {
+            get => _samplesForQuantification;
+            set
+            {
+                _samplesForQuantification = value;
+                SampleGroupResults = null;
+            }
+        }
+
+        /// <summary>
+        /// Dictionary mapping sample identifiers to measured intensity values for this group.
+        /// Supports both <see cref="SpectraFileInfo"/> (label-free) and <see cref="IsobaricQuantSampleInfo"/> (TMT/iTRAQ) as keys.
+        /// Setting this property invalidates <see cref="SampleGroupResults"/>, which will be
+        /// re-populated on the next call to <see cref="PopulateSampleGroupResults"/>.
+        /// </summary>
+        private Dictionary<ISampleInfo, double>? _intensitiesBySample;
+        public Dictionary<ISampleInfo, double>? IntensitiesBySample
+        {
+            get => _intensitiesBySample;
+            set
+            {
+                _intensitiesBySample = value;
+                SampleGroupResults = null;
+            }
+        }
 
         /// <summary>
         /// Set of all biopolymers (e.g., proteins, RNA sequences) that belong to this group.
@@ -149,8 +184,40 @@ namespace Omics.BioPolymerGroup
         /// All peptide-spectrum matches (PSMs) for this group that pass the 1% FDR threshold.
         /// Must be populated before calling <see cref="CalculateSequenceCoverage"/> or <see cref="Score"/>.
         /// Used for scoring, coverage calculation, and quantification.
+        /// Setting this property invalidates both <see cref="SampleGroupResults"/> and the cached
+        /// sequence coverage result.
         /// </summary>
-        public HashSet<ISpectralMatch> AllPsmsBelowOnePercentFDR { get; set; }
+        private HashSet<ISpectralMatch> _allPsmsBelowOnePercentFDR = null!;
+        public HashSet<ISpectralMatch> AllPsmsBelowOnePercentFDR
+        {
+            get => _allPsmsBelowOnePercentFDR;
+            set
+            {
+                _allPsmsBelowOnePercentFDR = value;
+                SampleGroupResults = null;
+                _coverageResult = null;
+            }
+        }
+
+        /// <summary>
+        /// Per biopolymer accession, the (position, modification) pairs whose protein-level occupancy is reported in
+        /// every sample group that covers the position: as 0/N where that group's PSMs cover it but none carries the
+        /// modification. Null (the default) reports only the pairs a sample group itself observes modified, so a
+        /// site covered without being modified is omitted, exactly as an uncovered one is.
+        /// Usually set by <see cref="ReportSitesSeenModifiedInAnySampleGroup"/>; a per-file subset group built by
+        /// <see cref="ConstructSubsetBioPolymerGroup"/> inherits it. Setting it invalidates
+        /// <see cref="SampleGroupResults"/>. Applies to <see cref="BioPolymerGroupType.Parent"/> groups only.
+        /// </summary>
+        private Dictionary<string, HashSet<(int Position, string ModificationIdWithMotif)>>? _occupancySitesToReport;
+        public Dictionary<string, HashSet<(int Position, string ModificationIdWithMotif)>>? OccupancySitesToReport
+        {
+            get => _occupancySitesToReport;
+            set
+            {
+                _occupancySitesToReport = value;
+                SampleGroupResults = null;
+            }
+        }
 
         /// <summary>
         /// The q-value for this biopolymer group, representing the minimum FDR at which 
@@ -169,16 +236,66 @@ namespace Omics.BioPolymerGroup
         public double BestBioPolymerWithSetModsScore { get; set; }
 
         /// <summary>
-        /// Dictionary mapping sample identifiers to measured intensity values for this group.
-        /// Supports both <see cref="SpectraFileInfo"/> (label-free) and <see cref="IsobaricQuantSampleInfo"/> (TMT/iTRAQ) as keys.
-        /// </summary>
-        public Dictionary<ISampleInfo, double> IntensitiesBySample { get; set; }
-
-        /// <summary>
         /// All biopolymers in this group ordered alphabetically by accession.
         /// Provides a stable, deterministic ordering for output and comparison.
         /// </summary>
         public List<IBioPolymer> ListOfBioPolymersOrderedByAccession { get; private set; }
+
+        /// <summary>
+        /// Per-sample-group quantification and modification occupancy results.
+        /// Each entry represents one (Condition × BiologicalReplicate) group for label-free data,
+        /// or one (File × Channel) for isobaric data.
+        /// Built by <see cref="PopulateSampleGroupResults"/> from <see cref="SamplesForQuantification"/>,
+        /// <see cref="IntensitiesBySample"/>, and <see cref="AllPsmsBelowOnePercentFDR"/>.
+        /// Consumed by <see cref="BioPolymerGroupTsvSchema"/> to build the per-sample output columns.
+        /// </summary>
+        public List<SampleGroupResult>? SampleGroupResults { get; set; }
+
+        #endregion
+
+        #region Rendering
+
+        /// <summary>
+        /// Tab-separated header line describing this group's own columns, matching the row returned
+        /// by <see cref="ToString"/>.
+        ///
+        /// Kept on the type, delegating to <see cref="BioPolymerGroupTsvSchema"/>, so there is one
+        /// implementation of how a column is produced while the member stays where its callers
+        /// expect it. MetaMorpheus's ProteinGroup overrides this and reads
+        /// <see cref="HasAssignedSampleIntensities"/>, so removing either in the same release that
+        /// introduces the schema would make that release one MetaMorpheus cannot adopt.
+        ///
+        /// A writer rendering a whole file should build the schema once from every group
+        /// (<see cref="BioPolymerGroupTsvSchema.For"/>) rather than taking the header from one group
+        /// and rows from the rest -- deriving header and rows from separate groups is what made the
+        /// table ragged before, and the dataset-wide schema is what fixes it.
+        /// </summary>
+        public virtual string GetTabSeparatedHeader() =>
+            TsvWriter.HeaderLine(BioPolymerGroupTsvSchema.For(new[] { this }));
+
+        /// <summary>
+        /// This group rendered as one tab-separated row, aligned with
+        /// <see cref="GetTabSeparatedHeader"/>.
+        /// </summary>
+        public override string ToString() =>
+            TsvWriter.RowLine(BioPolymerGroupTsvSchema.For(new[] { this }), this);
+
+        /// <summary>
+        /// Whether an engine assigned quantification to this group, and therefore whether its
+        /// intensity columns exist at all.
+        ///
+        /// Deliberately NOT <see cref="SampleGroupResult.HasIntensityData"/>. That answers a
+        /// per-sample-group question -- "did this sample group receive a value" -- and using it to
+        /// choose columns made a group whose samples were all unobserved describe a narrower table
+        /// than its neighbour. Both fields are required: an intensity dictionary without samples has
+        /// nothing to label, and samples without a dictionary have nothing to report.
+        ///
+        /// This is the same predicate <see cref="BioPolymerGroupTsvSchema.For"/> applies across a
+        /// dataset, evaluated over this group alone -- so the single-group schema above reproduces
+        /// exactly what this member used to gate, and no rendered output changes.
+        /// </summary>
+        protected bool HasAssignedSampleIntensities =>
+            SamplesForQuantification is { Count: > 0 } && IntensitiesBySample is not null;
 
         #endregion
 
@@ -204,6 +321,14 @@ namespace Omics.BioPolymerGroup
         public bool DisplayModsOnPeptides { get; set; }
 
         /// <summary>
+        /// Identifies the type of biopolymer in this group, which determines the modification
+        /// occupancy calculation strategy used by <see cref="PopulateSampleGroupResults"/>.
+        /// <see cref="BioPolymerGroupType.Parent"/> uses protein-level coordinates;
+        /// <see cref="BioPolymerGroupType.DigestionProduct"/> use digestion-product-local coordinates.
+        /// </summary>
+        public BioPolymerGroupType GroupType { get; }
+
+        /// <summary>
         /// Cached sequence coverage results from <see cref="CalculateSequenceCoverage"/>.
         /// Null until coverage is calculated. Invalidated when <see cref="MergeWith"/> is called.
         /// </summary>
@@ -217,269 +342,92 @@ namespace Omics.BioPolymerGroup
                 return _coverageResult!;
             }
         }
+
+        /// <summary>
+        /// True once <see cref="CalculateSequenceCoverage"/> has run and its result is still valid.
+        /// Lets a caller read <see cref="CoverageResult"/> only when it is already available, since
+        /// reading it otherwise triggers the calculation.
+        /// </summary>
+        public bool IsSequenceCoverageCalculated => _coverageResult is not null;
+
         #endregion
 
         #region Methods
 
         /// <summary>
-        /// Returns a tab-separated header line for output files, matching the format of <see cref="ToString"/>.
-        /// Header includes columns for biopolymer information, quantification, and statistical metrics.
+        /// Builds <see cref="SampleGroupResults"/> from the existing <see cref="SamplesForQuantification"/>,
+        /// <see cref="IntensitiesBySample"/>, and <see cref="AllPsmsBelowOnePercentFDR"/>.
+        /// Groups samples by (Condition, BiologicalReplicate) for label-free data, by
+        /// (File, Channel) for isobaric data, or by PSM file path when no experimental design is available.
+        /// For each group, computes spectral count, per-file intensities (stored on the result),
+        /// and modification occupancy at both protein and peptide levels.
         /// </summary>
-        /// <returns>Tab-separated header string suitable for TSV file output.</returns>
-        public string GetTabSeparatedHeader()
+        /// <remarks>
+        /// Must be called after <see cref="AllPsmsBelowOnePercentFDR"/> has been populated.
+        /// Invoked by <see cref="BioPolymerGroupTsvSchema"/> whenever <see cref="SampleGroupResults"/>
+        /// is null — which occurs after construction or after setting
+        /// <see cref="SamplesForQuantification"/>, <see cref="IntensitiesBySample"/>,
+        /// or <see cref="AllPsmsBelowOnePercentFDR"/>.
+        /// </remarks>
+        public void PopulateSampleGroupResults()
         {
-            var sb = new StringBuilder();
-            sb.Append("BioPolymer Accession" + '\t');
-            sb.Append("Gene" + '\t');
-            sb.Append("Organism" + '\t');
-            sb.Append("BioPolymer Full Name" + '\t');
-            sb.Append("BioPolymer Unmodified Mass" + '\t');
-            sb.Append("Number of BioPolymers in Group" + '\t');
-            sb.Append("Unique Sequences" + '\t');
-            sb.Append("Shared Sequences" + '\t');
-            sb.Append("Number of Sequences" + '\t');
-            sb.Append("Number of Unique Sequences" + '\t');
-            sb.Append("Sequence Coverage Fraction" + '\t');
-            sb.Append("Sequence Coverage" + '\t');
-            sb.Append("Sequence Coverage with Mods" + '\t');
-            sb.Append("Fragment Sequence Coverage" + '\t');
-            sb.Append("Modification Info List" + "\t");
-
-            if (SamplesForQuantification != null)
-            {
-                var spectraFiles = SamplesForQuantification.OfType<SpectraFileInfo>().ToList();
-                var isobaricSamples = SamplesForQuantification.OfType<IsobaricQuantSampleInfo>().ToList();
-
-                if (spectraFiles.Any())
-                {
-                    // Label-free header generation
-                    bool unfractionated = spectraFiles.Select(p => p.Fraction).Distinct().Count() == 1;
-                    bool conditionsUndefined = spectraFiles.All(p => string.IsNullOrEmpty(p.Condition));
-                    bool silacExperimentalDesign = spectraFiles.Any(p => !File.Exists(p.FullFilePathWithExtension));
-
-                    foreach (var sampleGroup in spectraFiles.GroupBy(p => p.Condition))
-                    {
-                        foreach (var sample in sampleGroup.GroupBy(p => p.BiologicalReplicate).OrderBy(p => p.Key))
-                        {
-                            if ((conditionsUndefined && unfractionated) || silacExperimentalDesign)
-                            {
-                                sb.Append("Intensity_" + sample.First().FilenameWithoutExtension + "\t");
-                            }
-                            else
-                            {
-                                sb.Append("Intensity_" + sample.First().Condition + "_" +
-                                          (sample.First().BiologicalReplicate + 1) + "\t");
-                            }
-                        }
-                    }
-                }
-                else if (isobaricSamples.Any())
-                {
-                    // Isobaric header generation - group by file, then by channel
-                    foreach (var fileGroup in isobaricSamples.GroupBy(p => p.FullFilePathWithExtension).OrderBy(g => g.Key))
-                    {
-                        foreach (var sample in fileGroup.OrderBy(p => p.ChannelLabel))
-                        {
-                            sb.Append($"Intensity_{Path.GetFileNameWithoutExtension(sample.FullFilePathWithExtension)}_{sample.ChannelLabel}\t");
-                        }
-                    }
-                }
-            }
-
-            sb.Append("Number of PSMs" + '\t');
-            sb.Append("BioPolymer Decoy/Contaminant/Target" + '\t');
-            sb.Append("BioPolymer Cumulative Target" + '\t');
-            sb.Append("BioPolymer Cumulative Decoy" + '\t');
-            sb.Append("BioPolymer QValue" + '\t');
-            sb.Append("Best Sequence Score" + '\t');
-            sb.Append("Best Sequence Notch QValue");
-            return sb.ToString();
+            SampleGroupResults = SampleGroupBuilder.Build(
+                SamplesForQuantification,
+                IntensitiesBySample,
+                AllPsmsBelowOnePercentFDR,
+                PopulateOccupancy);
         }
 
         /// <summary>
-        /// Returns a tab-separated string representation of this biopolymer group,
-        /// including all identification, quantification, and statistical information.
-        /// Format matches the header returned by <see cref="GetTabSeparatedHeader"/>.
+        /// Sets <see cref="OccupancySitesToReport"/> to the (position, modification) pairs that
+        /// <see cref="AllPsmsBelowOnePercentFDR"/> observe modified on each member biopolymer, i.e. in any sample
+        /// group of this group. Each sample group then reports such a site as 0/N wherever it covers the site
+        /// without seeing it modified, and a site seen modified in none stays unreported. A snapshot: call it again
+        /// after <see cref="AllPsmsBelowOnePercentFDR"/> changes, e.g. after <see cref="MergeWith"/>.
         /// </summary>
-        /// <returns>Tab-separated string suitable for TSV file output.</returns>
-        public override string ToString()
+        public void ReportSitesSeenModifiedInAnySampleGroup()
         {
-            var sb = new StringBuilder();
-
-            sb.Append(BioPolymerGroupName);
-            sb.Append("\t");
-
-            sb.Append(TruncateString(string.Join("|",
-                ListOfBioPolymersOrderedByAccession.Select(p => p.GeneNames.Select(x => x.Item2).FirstOrDefault()))));
-            sb.Append("\t");
-
-            sb.Append(TruncateString(string.Join("|",
-                ListOfBioPolymersOrderedByAccession.Select(p => p.Organism).Distinct())));
-            sb.Append("\t");
-
-            sb.Append(TruncateString(string.Join("|",
-                ListOfBioPolymersOrderedByAccession.Select(p => p.FullName).Distinct())));
-            sb.Append("\t");
-
-            var sequences = ListOfBioPolymersOrderedByAccession.Select(p => p.BaseSequence).Distinct();
-            var masses = sequences.Select(sequence =>
-                AllBioPolymersWithSetMods.FirstOrDefault(bpws => bpws.BaseSequence == sequence)?.MonoisotopicMass ?? double.NaN);
-
-            sb.Append(TruncateString(string.Join("|", masses)));
-            sb.Append("\t");
-
-            sb.Append("" + BioPolymers.Count);
-            sb.Append("\t");
-
-            // Compute unique and shared sequences directly
-            var (uniqueSeqOutput, sharedSeqOutput) = GetIdentifiedSequencesOutput();
-            sb.Append(TruncateString(uniqueSeqOutput));
-            sb.Append("\t");
-            sb.Append(TruncateString(sharedSeqOutput));
-            sb.Append("\t");
-
-            if (!DisplayModsOnPeptides)
-            {
-                sb.Append("" + AllBioPolymersWithSetMods.Select(p => p.BaseSequence).Distinct().Count());
-            }
-            else
-            {
-                sb.Append("" + AllBioPolymersWithSetMods.Select(p => p.FullSequence).Distinct().Count());
-            }
-            sb.Append("\t");
-
-            if (!DisplayModsOnPeptides)
-            {
-                sb.Append("" + UniqueBioPolymersWithSetMods.Select(p => p.BaseSequence).Distinct().Count());
-            }
-            else
-            {
-                sb.Append("" + UniqueBioPolymersWithSetMods.Select(p => p.FullSequence).Distinct().Count());
-            }
-            sb.Append("\t");
-
-            // Use cached coverage results (empty if not yet calculated)
-            var coverage = _coverageResult ?? new SequenceCoverageResult();
-
-            sb.Append(TruncateString(string.Join("|",
-                coverage.SequenceCoverageFraction.Select(p => string.Format("{0:0.#####}", p)))));
-            sb.Append("\t");
-
-            sb.Append(TruncateString(string.Join("|", coverage.SequenceCoverageDisplayList)));
-            sb.Append("\t");
-
-            sb.Append(TruncateString(string.Join("|", coverage.SequenceCoverageDisplayListWithMods)));
-            sb.Append("\t");
-
-            sb.Append(TruncateString(string.Join("|", coverage.FragmentSequenceCoverageDisplayList)));
-            sb.Append("\t");
-
-            sb.Append(TruncateString(string.Join("|", coverage.ModsInfo)));
-            sb.Append("\t");
-
-            // Output intensities
-            if (IntensitiesBySample != null && SamplesForQuantification != null)
-            {
-                var spectraFiles = SamplesForQuantification.OfType<SpectraFileInfo>().ToList();
-                var isobaricSamples = SamplesForQuantification.OfType<IsobaricQuantSampleInfo>().ToList();
-
-                if (spectraFiles.Any())
-                {
-                    // Label-free intensity output
-                    foreach (var sampleGroup in spectraFiles.GroupBy(p => p.Condition))
-                    {
-                        foreach (var sample in sampleGroup.GroupBy(p => p.BiologicalReplicate).OrderBy(p => p.Key))
-                        {
-                            double summedIntensity = sample.Sum(file =>
-                                IntensitiesBySample.TryGetValue(file, out var intensity) ? intensity : 0);
-
-                            if (summedIntensity > 0)
-                            {
-                                sb.Append(summedIntensity);
-                            }
-                            sb.Append("\t");
-                        }
-                    }
-                }
-                else if (isobaricSamples.Any())
-                {
-                    // Isobaric intensity output
-                    foreach (var fileGroup in isobaricSamples.GroupBy(p => p.FullFilePathWithExtension).OrderBy(g => g.Key))
-                    {
-                        foreach (var sample in fileGroup.OrderBy(p => p.ChannelLabel))
-                        {
-                            if (IntensitiesBySample.TryGetValue(sample, out var intensity) && intensity > 0)
-                            {
-                                sb.Append(intensity);
-                            }
-                            sb.Append("\t");
-                        }
-                    }
-                }
-            }
-
-            sb.Append("" + AllPsmsBelowOnePercentFDR.Count);
-            sb.Append("\t");
-
-            if (IsEntrapment && IsDecoy)
-            {
-                sb.Append("ED");
-            }
-            else if (IsEntrapment)
-            {
-                sb.Append("ET");
-            }
-            else if (IsDecoy)
-            {
-                sb.Append("D");
-            }
-            else if (IsContaminant)
-            {
-                sb.Append("C");
-            }
-            else
-            {
-                sb.Append("T");
-            }
-
-            sb.Append("\t");
-            sb.Append(CumulativeTarget);
-            sb.Append("\t");
-            sb.Append(CumulativeDecoy);
-            sb.Append("\t");
-            sb.Append(QValue);
-            sb.Append("\t");
-            sb.Append(BestBioPolymerWithSetModsScore);
-            sb.Append("\t");
-            sb.Append(BestBioPolymerWithSetModsQValue);
-
-            return sb.ToString();
+            // Keyed as PopulateOccupancy keys ParentOccupancy, by indexer, so a repeated accession cannot throw.
+            var sites = new Dictionary<string, HashSet<(int Position, string ModificationIdWithMotif)>>();
+            foreach (var bioPolymer in ListOfBioPolymersOrderedByAccession)
+                sites[bioPolymer.Accession] = ModificationOccupancyCalculator.GetSitesSeenModified(bioPolymer, AllPsmsBelowOnePercentFDR);
+            OccupancySitesToReport = sites;
         }
 
         /// <summary>
-        /// Computes pipe-delimited output strings for unique and shared sequences identified in this group.
-        /// Uses <see cref="DisplayModsOnPeptides"/> to determine whether to include modification annotations.
+        /// Populates protein-level and peptide-level modification occupancy on a <see cref="SampleGroupResult"/>
+        /// using the specified PSMs. PSM grouping, form filtering, TotalCount derivation, and intensity
+        /// lookup are all handled internally by <see cref="ModificationOccupancyCalculator"/>.
         /// </summary>
-        /// <returns>Tuple of (uniqueSequences, sharedSequences) pipe-delimited output strings.</returns>
-        private (string UniqueSequences, string SharedSequences) GetIdentifiedSequencesOutput()
+        private void PopulateOccupancy(SampleGroupResult result, List<ISpectralMatch> psms)
         {
-            var sharedSequences = AllBioPolymersWithSetMods.Except(UniqueBioPolymersWithSetMods);
-
-            string uniqueOutput;
-            string sharedOutput;
-
-            if (!DisplayModsOnPeptides)
+            if (GroupType == BioPolymerGroupType.Parent)
             {
-                uniqueOutput = string.Join("|", UniqueBioPolymersWithSetMods.Select(p => p.BaseSequence).Distinct());
-                sharedOutput = string.Join("|", sharedSequences.Select(p => p.BaseSequence).Distinct());
+                foreach (var bioPolymer in ListOfBioPolymersOrderedByAccession)
+                {
+                    HashSet<(int, string)>? sitesToReport = null;
+                    OccupancySitesToReport?.TryGetValue(bioPolymer.Accession, out sitesToReport);
+
+                    var occupancy = ModificationOccupancyCalculator.CalculateParentLevelOccupancy(
+                        bioPolymer, psms, sitesToReport);
+
+                    if (occupancy.Count > 0)
+                        result.ParentOccupancy[bioPolymer.Accession] = occupancy;
+                }
             }
             else
             {
-                uniqueOutput = string.Join("|", UniqueBioPolymersWithSetMods.Select(p => p.FullSequence).Distinct());
-                sharedOutput = string.Join("|", sharedSequences.Select(p => p.FullSequence).Distinct());
-            }
+                var psmsGroupedByBaseSequence = psms.GroupBy(p => p.BaseSequence);
+                foreach (var baseSeqGroup in psmsGroupedByBaseSequence)
+                { 
+                    var occupancy = ModificationOccupancyCalculator.CalculateDigestionProductLevelOccupancy(baseSeqGroup.ToList());
 
-            return (uniqueOutput, sharedOutput);
+                    if (occupancy.Count > 0)
+                    {
+                        result.DigestionProductOccupancy[baseSeqGroup.Key] = occupancy;
+                    }
+                }
+            }
         }
 
         /// <summary>
@@ -518,6 +466,7 @@ namespace Omics.BioPolymerGroup
         ///   <item><description><see cref="UniqueBioPolymersWithSetMods"/> contains the union of both groups' unique sequences</description></item>
         ///   <item><description><see cref="AllPsmsBelowOnePercentFDR"/> contains the union of both groups' PSMs</description></item>
         ///   <item><description><see cref="ListOfBioPolymersOrderedByAccession"/> and <see cref="BioPolymerGroupName"/> are recalculated</description></item>
+        ///   <item><description><see cref="IsDecoy"/>, <see cref="IsContaminant"/> and <see cref="IsEntrapment"/> are recalculated from the merged members</description></item>
         ///   <item><description>Cached coverage results are invalidated</description></item>
         /// </list>
         /// </remarks>
@@ -531,9 +480,11 @@ namespace Omics.BioPolymerGroup
 
             ListOfBioPolymersOrderedByAccession = BioPolymers.OrderBy(p => p.Accession).ToList();
             BioPolymerGroupName = string.Join("|", ListOfBioPolymersOrderedByAccession.Select(p => p.Accession));
+            SetFlagsFromMembers();
 
             // Invalidate cached coverage since PSMs changed
             _coverageResult = null;
+            SampleGroupResults = null;
         }
 
         /// <summary>
@@ -555,10 +506,18 @@ namespace Omics.BioPolymerGroup
             var allUniqueSequencesForThisFile =
                 new HashSet<IBioPolymerWithSetMods>(UniqueBioPolymersWithSetMods.Intersect(allSequencesForThisFile));
 
-            BioPolymerGroup subsetGroup = new BioPolymerGroup(BioPolymers, allSequencesForThisFile, allUniqueSequencesForThisFile)
+            // ConstructSubsetBioPolymerGroup passes it through the constructor instead of object initializer
+            BioPolymerGroup subsetGroup = new BioPolymerGroup(
+                BioPolymers,
+                allSequencesForThisFile,
+                allUniqueSequencesForThisFile,
+                GroupType)
             {
                 AllPsmsBelowOnePercentFDR = allPsmsForThisFile,
-                DisplayModsOnPeptides = DisplayModsOnPeptides
+                DisplayModsOnPeptides = DisplayModsOnPeptides,
+                // The sites seen modified anywhere, not only in this file, so a file that covered one without
+                // modifying it reports 0/N.
+                OccupancySitesToReport = OccupancySitesToReport
             };
 
             if (SamplesForQuantification != null)
@@ -589,17 +548,16 @@ namespace Omics.BioPolymerGroup
         ///   <item><description><b>Fragment-level coverage:</b> Only residues with supporting fragment ion evidence 
         ///   are considered covered. Requires PSMs to implement <see cref="IHasSequenceCoverageFromFragments"/>.</description></item>
         /// </list>
-        /// 
         /// Display strings use uppercase letters for covered residues and lowercase for uncovered residues.
-        /// Also calculates modification occupancy statistics and populates <see cref="SequenceCoverageResult.ModsInfo"/>.
         /// </summary>
         /// <remarks>
-        /// This method should be called after <see cref="AllPsmsBelowOnePercentFDR"/> has been populated.
-        /// If PSMs do not implement <see cref="IHasSequenceCoverageFromFragments"/>, fragment-level coverage
-        /// will show all residues as uncovered (all lowercase).
-        /// Results are cached and used by <see cref="ToString"/> for output formatting.
+        /// Must be called after <see cref="AllPsmsBelowOnePercentFDR"/> has been populated.
+        /// If PSMs do not implement <see cref="IHasSequenceCoverageFromFragments"/>, fragment-level
+        /// coverage will show all residues as uncovered (all lowercase).
+        /// Results are cached and invalidated by <see cref="MergeWith"/> or reassignment of
+        /// <see cref="AllPsmsBelowOnePercentFDR"/>.
         /// </remarks>
-        public void CalculateSequenceCoverage()
+        public virtual void CalculateSequenceCoverage()
         {
             var result = new SequenceCoverageResult();
 
@@ -769,107 +727,9 @@ namespace Omics.BioPolymerGroup
                 }
 
                 result.SequenceCoverageDisplayListWithMods.Add(sequenceCoverageWithModsBuilder.ToString());
-
-                // Calculate modification occupancy statistics
-                if (modsOnThisBioPolymer.Any())
-                {
-                    CalculateModificationOccupancy(bioPolymer, bioPolymersWithLocalizedMods[bioPolymer], result);
-                }
             }
 
             _coverageResult = result;
-        }
-
-        /// <summary>
-        /// Calculates modification occupancy statistics for a biopolymer and adds them to <see cref="SequenceCoverageResult.ModsInfo"/>.
-        /// Occupancy is calculated as the fraction of peptides covering each modification site that contain the modification.
-        /// </summary>
-        /// <param name="bioPolymer">The biopolymer to calculate modification occupancy for.</param>
-        /// <param name="localizedSequences">Sequences with localized modifications mapping to this biopolymer.</param>
-        /// <param name="result">The result object to populate with modification info.</param>
-        private void CalculateModificationOccupancy(IBioPolymer bioPolymer, List<IBioPolymerWithSetMods> localizedSequences, SequenceCoverageResult result)
-        {
-            var modCounts = new List<int>();      // Count of modified peptides at each position
-            var totalCounts = new List<int>();    // Count of all peptides covering each position
-            var modPositions = new List<(int index, string modName)>();
-
-            foreach (var sequence in localizedSequences)
-            {
-                foreach (var mod in sequence.AllModsOneIsNterminus)
-                {
-                    // Skip common variable/fixed mods and peptide terminal mods
-                    if (mod.Value.ModificationType.Contains("Common Variable") ||
-                        mod.Value.ModificationType.Contains("Common Fixed") ||
-                        mod.Value.LocationRestriction.Equals("NPep") ||
-                        mod.Value.LocationRestriction.Equals("PepC"))
-                    {
-                        continue;
-                    }
-
-                    int indexInProtein;
-                    if (mod.Value.LocationRestriction.Equals("N-terminal."))
-                    {
-                        indexInProtein = 1;
-                    }
-                    else if (mod.Value.LocationRestriction.Equals("Anywhere."))
-                    {
-                        indexInProtein = sequence.OneBasedStartResidue + mod.Key - 2;
-                    }
-                    else if (mod.Value.LocationRestriction.Equals("C-terminal."))
-                    {
-                        indexInProtein = bioPolymer.Length;
-                    }
-                    else
-                    {
-                        // Skip unrecognized location restrictions
-                        continue;
-                    }
-
-                    var modKey = (indexInProtein, mod.Value.IdWithMotif);
-
-                    if (modPositions.Contains(modKey))
-                    {
-                        modCounts[modPositions.IndexOf(modKey)]++;
-                    }
-                    else
-                    {
-                        modPositions.Add(modKey);
-
-                        // Count total peptides covering this position
-                        int peptidesAtPosition = 0;
-                        foreach (var seq in localizedSequences)
-                        {
-                            int rangeStart = seq.OneBasedStartResidue - (indexInProtein == 1 ? 1 : 0);
-                            if (indexInProtein >= rangeStart && indexInProtein <= seq.OneBasedEndResidue)
-                            {
-                                peptidesAtPosition++;
-                            }
-                        }
-
-                        totalCounts.Add(peptidesAtPosition);
-                        modCounts.Add(1);
-                    }
-                }
-            }
-
-            // Build modification info string
-            var modStrings = new List<(int position, string info)>();
-            for (int i = 0; i < modCounts.Count; i++)
-            {
-                string position = modPositions[i].index.ToString();
-                string modName = modPositions[i].modName;
-                string occupancy = ((double)modCounts[i] / totalCounts[i]).ToString("F2");
-                string fractionalOccupancy = $"{modCounts[i]}/{totalCounts[i]}";
-                string modString = $"#aa{position}[{modName},info:occupancy={occupancy}({fractionalOccupancy})]";
-                modStrings.Add((modPositions[i].index, modString));
-            }
-
-            string modInfoString = string.Join(";", modStrings.OrderBy(x => x.position).Select(x => x.info));
-
-            if (!string.IsNullOrEmpty(modInfoString))
-            {
-                result.ModsInfo.Add(modInfoString);
-            }
         }
 
         #endregion
@@ -916,23 +776,6 @@ namespace Omics.BioPolymerGroup
         #region Private Helpers
 
         /// <summary>
-        /// Truncates a string to <see cref="MaxStringLength"/> if it exceeds that length.
-        /// Used to ensure output compatibility with Excel's cell character limits.
-        /// </summary>
-        /// <param name="input">The string to truncate.</param>
-        /// <returns>Truncated string, original string if within limits, or empty string if input is null/empty.</returns>
-        private static string TruncateString(string? input)
-        {
-            if (string.IsNullOrEmpty(input))
-                return string.Empty;
-
-            if (MaxStringLength <= 0 || input.Length <= MaxStringLength)
-                return input;
-
-            return input.Substring(0, MaxStringLength);
-        }
-
-        /// <summary>
         /// Holds cached sequence coverage calculation results from <see cref="CalculateSequenceCoverage"/>.
         /// Encapsulates the various coverage display lists to avoid storing them as separate class properties.
         /// </summary>
@@ -962,13 +805,6 @@ namespace Omics.BioPolymerGroup
             /// Will show all lowercase if PSMs do not implement <see cref="IHasSequenceCoverageFromFragments"/>.
             /// </summary>
             public List<string> FragmentSequenceCoverageDisplayList { get; } = new();
-
-            /// <summary>
-            /// Modification occupancy information for this group. Each string describes a modification 
-            /// at a specific position with its occupancy fraction (e.g., how often the site is modified).
-            /// Format: #aa{position}[{modName},info:occupancy={fraction}({count}/{total})]
-            /// </summary>
-            public List<string> ModsInfo { get; } = new();
         }
 
         #endregion

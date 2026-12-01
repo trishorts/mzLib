@@ -1,16 +1,18 @@
-﻿using NUnit.Framework;
-using Omics.SequenceConversion;
-using PredictionClients.Koina.SupportedModels.FlyabilityModels;
-using PredictionClients.Koina.Util;
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using NUnit.Framework;
+using Omics.SequenceConversion;
+using PredictionClients.Koina.AbstractClasses;
+using PredictionClients.Koina.SupportedModels.FlyabilityModels;
 
-namespace Test.KoinaTests
+namespace Test.KoinaTests.FlyabilityPrediction
 {
     [TestFixture]
+    [Category("ExternalService")]
+    [Category("Koina")]
     [System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]
-    public class PFly2024FineTunedTests
+    public class PFly2024FineTunedTests : KoinaLiveTestFixture
     {
         /// <summary>
         /// Tests that the model correctly processes valid peptide sequences without throwing exceptions.
@@ -51,7 +53,7 @@ namespace Test.KoinaTests
                 new DetectabilityPredictionInput("PEPTIDEPEPI")
             };
    
-            var model = new PFly2024FineTuned();
+            var model = new PFly2024FineTuned(modHandlingMode: SequenceConversionHandlingMode.UsePrimarySequence);
             var predictions = model.Predict(modelInputs);
 
             Assert.That(predictions.Count, Is.EqualTo(4), "Should return predictions for all inputs");
@@ -261,7 +263,7 @@ namespace Test.KoinaTests
             Assert.That(model.DetectabilityClasses[3], Is.EqualTo("High Detectability"));
             Assert.That(model.MaxPeptideLength, Is.EqualTo(40));
             Assert.That(model.MinPeptideLength, Is.EqualTo(1));
-            Assert.That(model.ModHandlingMode, Is.EqualTo(SequenceConversionHandlingMode.UsePrimarySequence));
+            Assert.That(model.ModHandlingMode, Is.EqualTo(SequenceConversionHandlingMode.ReturnNull));
             Assert.That(model.AllowedUnimodIds.Count, Is.EqualTo(0), "PFly does not support any modifications");
         }
 

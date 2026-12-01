@@ -1,18 +1,19 @@
-﻿using Easy.Common.Extensions;
+﻿using System;
+using System.Collections.Generic;
+using System.Linq;
+using Easy.Common.Extensions;
 using NUnit.Framework;
 using Omics.SequenceConversion;
 using PredictionClients.Koina.AbstractClasses;
 using PredictionClients.Koina.SupportedModels.RetentionTimeModels;
-using PredictionClients.Koina.Util;
-using System;
-using System.Collections.Generic;
-using System.Linq;
 
-namespace Test.KoinaTests
+namespace Test.KoinaTests.RetentionTimePrediction
 {
     [TestFixture]
+    [Category("ExternalService")]
+    [Category("Koina")]
     [System.Diagnostics.CodeAnalysis.ExcludeFromCodeCoverage]
-    public class Prosit2020iRTTMTTests
+    public class Prosit2020iRTTMTTests : KoinaLiveTestFixture
     {
         [Test]
         public void TestProsit2020iRTTMTPrediction()
@@ -51,7 +52,7 @@ namespace Test.KoinaTests
             var modelInputs = new List<RetentionTimePredictionInput>
             {
                 new RetentionTimePredictionInput("[Common Fixed:TMT6plex on N-terminus]PEPTIDE"),
-                new RetentionTimePredictionInput("[Common Fixed:TMT10pro on N-terminus]TESTING")
+                new RetentionTimePredictionInput("[Common Fixed:TMTpro on N-terminus]TESTING")
             };
 
             var model = new Prosit2020iRTTMT();

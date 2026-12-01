@@ -1,111 +1,113 @@
-# ============================================================================
-# PROTEASE DEFINITIONS FILE
-# ============================================================================
-# Lines starting with '#' are comments and will be ignored by the parser.
-#
-# COLUMN DEFINITIONS (tab-separated):
-# ----------------------------------------------------------------------------
-# 1. Name                    - Unique identifier for the protease
-# 2. Motif                   - Cleavage motif syntax defining where cleavage occurs (see below)
-# 3. Specificity             - One of: full, semi, none, SingleN, SingleC
-# 4. PSI-MS Accession        - Standard identifier (e.g., MS:1001313)
-# 5. PSI-MS Name             - Standard name from PSI-MS ontology
-# 6. Cleavage Modification   - Name of modification applied at cleavage site (optional)
-#
-# ============================================================================
-# CUSTOM PROTEASES
-# ============================================================================
-# To add custom proteases or override built-in definitions:
-#
-# 1. Create a TSV file with the same column format as this file
-# 2. Call ProteaseDictionary.LoadAndMergeCustomProteases(path)
-#
-# Merge rules:
-#   - If a protease name matches an existing entry, it will be OVERWRITTEN
-#   - If a protease name is new, it will be ADDED to the dictionary
-#
-# To reset to defaults: ProteaseDictionary.ResetToDefaults()
-#
-# Example custom proteases file:
-# ----------------------------------------------------------------------------
-# Name	Motif	Specificity	PSI-MS Accession	PSI-MS Name	Cleavage Modification
-# MyCustomProtease	"K|,R|"	full			
-# trypsin	"K|,R|"	full	MS:1001313	Trypsin	
-# ----------------------------------------------------------------------------
-# The first line adds a new protease; the second adds a trypsin variant without proline restriction
-# (Note: The built-in trypsin|P has proline restriction via the [P] in its motif)
-#
-# ============================================================================
-# MOTIF SYNTAX GUIDE
-# ============================================================================
-# The motif syntax uses a simple pattern language:
-#
-# BASIC ELEMENTS:
-#   |     = Cleavage point (where the peptide bond is cut)
-#   X     = Any amino acid (wildcard)
-#   A-Z   = Specific amino acid (single letter code)
-#   B     = Aspartate (D) or Asparagine (N)
-#   J     = Isoleucine (I) or Leucine (L)
-#   Z     = Glutamate (E) or Glutamine (Q)
-#
-# POSITION RELATIVE TO CLEAVAGE:
-#   K|    = Cleave AFTER lysine (C-terminal cleavage)
-#   |K    = Cleave BEFORE lysine (N-terminal cleavage)
-#   
-# PREVENTING CLEAVAGE (square brackets):
-#   K[P]| = Cleave after K, UNLESS followed by P
-#          (prevents cleavage when P is C-terminal to K)
-#
-# MULTIPLE MOTIFS (comma-separated):
-#   "K[P]|,R[P]|" = Cleave after K or R, unless followed by P
-#
-# WILDCARD EXCLUSIONS (curly braces):
-#   GPX{P}|GPX{P} = Match GPX|GPX pattern, but X cannot be P
-#
-# ============================================================================
-# EXAMPLES
-# ============================================================================
-# Trypsin:     "K[P]|,R[P]|"  - Cleaves after K or R, not before P
-# Asp-N:       |D             - Cleaves before D (N-terminal to D)
-# Lys-C:       K[P]|          - Cleaves after K, not before P
-# Non-specific: X|            - Cleaves after any residue
-# Top-down:    (empty)        - No cleavage (intact protein)
-#
-# ============================================================================
-# CLEAVAGE SPECIFICITY VALUES
-# ============================================================================
-# full    - Both termini must match cleavage rules
-# semi    - Only one terminus must match cleavage rules
-# none    - No enzymatic cleavage (top-down, peptidomics)
-# SingleN - Single cleavage, N-terminal fragments only
-# SingleC - Single cleavage, C-terminal fragments only
-#
-# SingleN/SingleC Example:
-# Given a sequence "PEPTIDE", single cleavage produces ladder fragments:
-#
-#   SingleN (keeps N-terminus):     SingleC (keeps C-terminus):
-#   P                               EPTIDE
-#   PE                              PTIDE
-#   PEP                             TIDE
-#   PEPT                            IDE
-#   PEPTI                           DE
-#   PEPTID                          E
-#
-# ============================================================================
-# PROTEASE DEFINITIONS
-# ============================================================================
-Name	Motif	Specificity	PSI-MS Accession	PSI-MS Name	Cleavage Modification
+# ============================================================================					
+# PROTEASE DEFINITIONS FILE					
+# ============================================================================					
+# Lines starting with '#' are comments and will be ignored by the parser.					
+#					
+# COLUMN DEFINITIONS (tab-separated):					
+# ----------------------------------------------------------------------------					
+# 1. Name                    - Unique identifier for the protease					
+# 2. Motif                   - Cleavage motif syntax defining where cleavage occurs (see below)					
+# 3. Specificity             - One of: full, semi, none, SingleN, SingleC					
+# 4. PSI-MS Accession        - Standard identifier (e.g., MS:1001313)					
+# 5. PSI-MS Name             - Standard name from PSI-MS ontology					
+# 6. Cleavage Modification   - Name of modification applied at cleavage site (optional)					
+# 7. Cleavage Requirement    - Modification a motif needs to cut, e.g. P2:O-glycan, or after "!" must not have (optional)					
+#					
+# ============================================================================					
+# CUSTOM PROTEASES					
+# ============================================================================					
+# To add custom proteases (names that do not already exist in this file):					
+#					
+# 1. Create a TSV file with the same column format as this file					
+# 2. Call ProteaseDictionary.LoadAndMergeCustomProteases(path)					
+#					
+# Merge rules:					
+#   - If a protease name matches an existing entry (embedded or already-loaded custom),					
+#     the custom entry is SKIPPED and the existing definition is retained					
+#   - If a protease name is new, it will be ADDED to the dictionary					
+#   - The returned CustomDigestionAgentLoadResult lists which names were Added vs Skipped					
+#					
+# Example custom proteases file:					
+# ----------------------------------------------------------------------------					
+# Name	Motif	Specificity	PSI-MS Accession	PSI-MS Name	Cleavage Modification	Cleavage Requirement
+# MyCustomProtease	K|,R|	full			
+# MyTrypsinNoProline	K|,R|	full	MS:1001313	Trypsin	
+# ----------------------------------------------------------------------------					
+# Both lines add new proteases. The second is a trypsin-like variant without proline restriction.					
+# (Note: The built-in trypsin|P has proline restriction via the [P] in its motif. A custom entry					
+# named "trypsin|P" would collide with the embedded definition and be skipped.)					
+#					
+# ============================================================================					
+# MOTIF SYNTAX GUIDE					
+# ============================================================================					
+# The motif syntax uses a simple pattern language:					
+#					
+# BASIC ELEMENTS:					
+#   |     = Cleavage point (where the peptide bond is cut)					
+#   X     = Any amino acid (wildcard)					
+#   A-Z   = Specific amino acid (single letter code)					
+#   B     = Aspartate (D) or Asparagine (N)					
+#   J     = Isoleucine (I) or Leucine (L)					
+#   Z     = Glutamate (E) or Glutamine (Q)					
+#					
+# POSITION RELATIVE TO CLEAVAGE:					
+#   K|    = Cleave AFTER lysine (C-terminal cleavage)					
+#   |K    = Cleave BEFORE lysine (N-terminal cleavage)					
+#   					
+# PREVENTING CLEAVAGE (square brackets):					
+#   K[P]| = Cleave after K, UNLESS followed by P					
+#          (prevents cleavage when P is C-terminal to K)					
+#					
+# MULTIPLE MOTIFS (comma-separated):					
+#   "K[P]|,R[P]|" = Cleave after K or R, unless followed by P					
+#					
+# WILDCARD EXCLUSIONS (curly braces):					
+#   GPX{P}|GPX{P} = Match GPX|GPX pattern, but X cannot be P					
+#					
+# ============================================================================					
+# EXAMPLES					
+# ============================================================================					
+# Trypsin:     "K[P]|,R[P]|"  - Cleaves after K or R, not before P					
+# Asp-N:       |D             - Cleaves before D (N-terminal to D)					
+# Lys-C:       K[P]|          - Cleaves after K, not before P					
+# Non-specific: X|            - Cleaves after any residue					
+# Top-down:    (empty)        - No cleavage (intact protein)					
+#					
+# ============================================================================					
+# CLEAVAGE SPECIFICITY VALUES					
+# ============================================================================					
+# full    - Both termini must match cleavage rules					
+# semi    - Only one terminus must match cleavage rules					
+# none    - No enzymatic cleavage (top-down, peptidomics)					
+# SingleN - Single cleavage, N-terminal fragments only					
+# SingleC - Single cleavage, C-terminal fragments only					
+#					
+# SingleN/SingleC Example:					
+# Given a sequence "PEPTIDE", single cleavage produces ladder fragments:					
+#					
+#   SingleN (keeps N-terminus):     SingleC (keeps C-terminus):					
+#   P                               EPTIDE					
+#   PE                              PTIDE					
+#   PEP                             TIDE					
+#   PEPT                            IDE					
+#   PEPTI                           DE					
+#   PEPTID                          E					
+#					
+# ============================================================================					
+# PROTEASE DEFINITIONS					
+# ============================================================================					
+Name	Motif	Specificity	PSI-MS Accession	PSI-MS Name	Cleavage Modification	Cleavage Requirement
 Arg-C	R|	full	MS:1001303	Arg-C	
 Asp-N	|D	full	MS:1001304	Asp-N	
-chymotrypsin|P	"F[P]|,W[P]|,Y[P]|,L[P]|"	full	MS:1001306	Chymotrypsin	
+chymotrypsin|P	F[P]|,W[P]|,Y[P]|,L[P]|	full	MS:1001306	Chymotrypsin	
 CNBr	M|	full	MS:1001307	CNBr	Homoserine lactone on M
-elastase|P	"A[P]|,V[P]|,S[P]|,G[P]|,L[P]|,I[P]|"	full		Elastase	
+elastase|P	I[P]|,S[P]|,L[P]|,V[P]|,N[P]|,T[P]|,K[P]|,A[P]|,G[P]|,Y[P]|,Q[P]|,R[P]|,F[P]|,D[P]|	full		Elastase	
 Glu-C	E|	full			
-Glu-C (with asp)	"E|,D|"	full			
+Glu-C (with asp)	E|,D|	full			
 Lys-C|P	K[P]|	full	MS:1001309	Lys-C	
 Lys-N	|K	full			
-trypsin	"K|,R|"	full	MS:1001313	Trypsin	
-trypsin|P	"K[P]|,R[P]|"	full	MS:1001313	Trypsin	
+trypsin	K|,R|	full	MS:1001313	Trypsin	
+trypsin|P	K[P]|,R[P]|	full	MS:1001313	Trypsin	
 tryptophan oxidation	W|	full			
 non-specific	X|	full	MS:1001956	unspecific cleavage	
 top-down		none	MS:1001955	no cleavage	
@@ -113,7 +115,36 @@ singleN		SingleN	MS:1001957	single cleavage
 singleC		SingleC	MS:1001958	single cleavage	
 peptidomics		none		no cleavage	
 collagenase	GPX|GPX	full			
-StcE-trypsin	"TX|T,TX|S,SX|T,SX|S,K|,R|"	full		StcE/Trypsin	
+# ----------------------------------------------------------------------------
+# O-GLYCOPROTEASES (mucinases)
+# ----------------------------------------------------------------------------
+# StcE recognizes S/T-X-S/T and cleaves before the last residue of that motif,
+# but ONLY when the FIRST S/T is O-GLYCOSYLATED. Activity is abolished by
+# deglycosylation. Malaker et al., PNAS 2019 (doi:10.1073/pnas.1813020116).
+#
+# OpeRATOR (OgpA), IMPa and SmE cleave N-terminal to an O-glycosylated S/T: the
+# glycan is at P1'. IMPa does not cut after Asp ([D]|) nor between two adjacent
+# glycosites (P1:!O-glycan, where "!" means the glycan prevents the cut). Not
+# encoded: OpeRATOR refusing the Tn antigen and core 2, so it cuts as SmE does,
+# and IMPa's slower cuts after Ile and Arg. Trastoy et al., Nat Commun 2020
+# (doi:10.1038/s41467-020-18696-y); Vainauskas et al., Anal Chem 2022
+# (doi:10.1021/acs.analchem.1c04055); Chongsaritsinsuk et al., Nat Commun 2023
+# (doi:10.1038/s41467-023-41756-y).
+#
+# The Cleavage Requirement column carries these glycan rules. It is honoured only
+# when DigestionParams.RespectCleavagePromotingModifications is set, which
+# defaults to false. With it off every entry here matches SEQUENCE ONLY and
+# OVER-DIGESTS: the StcE entries give a superset of true StcE peptides, and the
+# other three cut before every S and T.
+StcE	TX|T,TX|S,SX|T,SX|S	full		StcE		P2:O-glycan
+StcE-trypsin	TX|T,TX|S,SX|T,SX|S,K|,R|	full		StcE/Trypsin		P2:O-glycan
+OpeRATOR	|T,|S	full		OpeRATOR		P1':O-glycan
+IMPa	[D]|T,[D]|S	full		IMPa		P1':O-glycan;P1:!O-glycan
+SmE	|T,|S	full		SmE		P1':O-glycan
+OpeRATOR-trypsin|P	|T,|S,K[P]|,R[P]|	full		OpeRATOR/Trypsin		P1':O-glycan
+IMPa-trypsin|P	[D]|T,[D]|S,K[P]|,R[P]|	full		IMPa/Trypsin		P1':O-glycan;P1:!O-glycan
+SmE-trypsin|P	|T,|S,K[P]|,R[P]|	full		SmE/Trypsin		P1':O-glycan
 CNBr_old	M|	full	MS:1001307	CNBr	
-CNBr_N	|M	full	MS:1001307	CNBr	Test on M
-ProAlanase	"P|,A|"	full			
+CNBr_N	|M	full	MS:1001307	CNBr	Homoserine lactone N-terminal on M
+ProAlanase	P|,A|	full			
+subtilisin|P	N[P]|,S[P]|,L[P]|,K[P]|,I[P]|,D[P]|,Y[P]|,V[P]|,G[P]|,F[P]|,T[P]|,E[P]|,Q[P]|,A[P]|,R[P]|	full	MS:1001312	Subtilisin

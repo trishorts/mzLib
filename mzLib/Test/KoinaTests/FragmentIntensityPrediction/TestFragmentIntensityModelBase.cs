@@ -1,12 +1,12 @@
-﻿using NUnit.Framework;
+﻿using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using NUnit.Framework;
 using Omics.SequenceConversion;
 using PredictionClients.Koina.AbstractClasses;
 using PredictionClients.Koina.Util;
-using System;
-using System.Collections.Generic;
-using System.ComponentModel;
 
-namespace Test.KoinaTests
+namespace Test.KoinaTests.FragmentIntensityPrediction
 {
     /// <summary>
     /// Test harness for FragmentIntensityModel validation logic.
@@ -46,9 +46,9 @@ namespace Test.KoinaTests
             : base(Converter)
         {
             AllowedPrecursorCharges = allowedCharges ?? new HashSet<int> { 2, 3, 4 };
-            AllowedCollisionEnergies = allowedEnergies ?? new HashSet<int>();
-            AllowedInstrumentTypes = allowedInstruments ?? new HashSet<string>();
-            AllowedFragmentationTypes = allowedFragmentations ?? new HashSet<string>();
+            AllowedCollisionEnergies = allowedEnergies;
+            AllowedInstrumentTypes = allowedInstruments;
+            AllowedFragmentationTypes = allowedFragmentations;
             ModHandlingMode = modHandlingMode;
             ParameterHandlingMode = parameterHandlingMode;
             FragmentIonMappingMode = fragmentIonMappingMode;
