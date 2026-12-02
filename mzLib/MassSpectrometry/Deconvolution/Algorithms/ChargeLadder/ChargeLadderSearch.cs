@@ -17,9 +17,11 @@ namespace MassSpectrometry
     /// <param name="SearchMassFactor">Species are searched up to MaxMass × this, accepted and subtracted like any other, but
     /// only those within [MinMass, MaxMass] are returned. A species above the reported range then claims its own peaks
     /// instead of leaving every third or fifth charge state to read as a complete series at 2M/3 or 2M/5. CSD engine v15.</param>
+    /// <param name="YieldDecoysToDimers">With decoys on, a winning decoy yields to a real dimer at twice its mass
+    /// (<see cref="ChargeLadderSearch"/> PreferDimerTarget). Off only to measure the rule.</param>
     internal sealed record ChargeLadderOptions(int MinCharge, int MaxCharge, double MinMass, double MaxMass,
         double RelativeTolerance, int MinCharges, double MaxNullProbability = 1e-6, double LocalDensityHalfWindow = 10,
-        double IsotopeTolerancePpm = 10, int MinClusterIsotopes = 3, double SearchMassFactor = 2)
+        double IsotopeTolerancePpm = 10, int MinClusterIsotopes = 3, double SearchMassFactor = 2, bool YieldDecoysToDimers = true)
     {
         /// <summary>The largest mass searched (MaxMass × SearchMassFactor).</summary>
         public double SearchMaxMass => MaxMass * SearchMassFactor;
@@ -204,7 +206,7 @@ namespace MassSpectrometry
         private LadderHypothesis PreferDimerTarget(LadderHypothesis best, double[] mz, double[] residual, double[] intensity,
             int[] featureCharge, bool[] claimed, List<LadderHypothesis> accepted, double maxLog)
         {
-            if (!best.IsDecoy || 2 * best.AverageMass > _options.SearchMaxMass) return best;
+            if (!_options.YieldDecoysToDimers || !best.IsDecoy || 2 * best.AverageMass > _options.SearchMaxMass) return best;
             var dimer = Refine(2 * best.AverageMass, mz, residual, intensity, featureCharge, claimed, null, false);
             if (dimer == null || dimer.LogNullProbability > maxLog || !(dimer.Score > 0)) return best;
             if (dimer.Score < DimerYieldFraction * best.Score || AlreadyAccepted(accepted, dimer)) return best;
@@ -298,7 +300,7 @@ namespace MassSpectrometry
         /// twentieth of its original intensity is spent. Every peak it touches is marked claimed (v8). Returns the peaks that
         /// changed, claimed ones included.
         /// </summary>
-        private static HashSet<int> Subtract(LadderHypothesis h, double[] mz, double[] intensity, double[] residual, int[] featureCharge, bool[] claimed)
+        private HashSet<int> Subtract(LadderHypothesis h, double[] mz, double[] intensity, double[] residual, int[] featureCharge, bool[] claimed)
         {
             var fit = Fit(h, residual);
             var changed = new HashSet<int>();
@@ -318,6 +320,10 @@ namespace MassSpectrometry
                 double keep = Math.Max(0, 1 - fit[k] / residual[i]);
                 Reduce(i, keep);
                 double z = label + offset;
+                // v20: the other lobes of a merged charge state, the peaks its mass was read from (WindowMean), go with it.
+                double target = h.AverageMass / z + Constants.ProtonMass, tolerance = target * _options.RelativeTolerance;
+                for (int j = LowerBound(mz, target - tolerance); j < mz.Length && mz[j] <= target + tolerance; j++)
+                    if (j != i && !claimed[j] && residual[j] > 0 && (featureCharge[j] == 0 || featureCharge[j] == label)) Reduce(j, keep);
                 double centre = h.AverageMass / z + Constants.ProtonMass, half = ownMass / z, maxGap = 1.5 * 1.00335483507 / z;
                 foreach (int dir in new[] { 1, -1 })
                 {
@@ -588,8 +594,16 @@ namespace MassSpectrometry
                 matches = Match(mass, mz, intensity, featureCharge, claimed, touched, offset);
                 // A charge state fixed by a resolved isotope cluster counts twice toward MinCharges (v4).
                 if (matches.Count + matches.Count(m => featureCharge[m.PeakIndex] > 0) < _options.MinCharges) return null;
-                double w = matches.Sum(m => intensity[m.PeakIndex]);
-                mass = matches.Sum(m => intensity[m.PeakIndex] * (m.Charge + offset) * (mz[m.PeakIndex] - Constants.ProtonMass)) / w;
+                // v20: each charge state is read at the intensity-weighted mean of every peak in its window, not at its
+                // tallest peak alone: real merged charge states are lobed, one centroid per lobe.
+                double w = 0, sum = 0;
+                foreach (var m in matches)
+                {
+                    var (meanMz, weight) = WindowMean(mass, m.Charge, offset, mz, intensity, featureCharge, claimed);
+                    w += weight;
+                    sum += weight * (m.Charge + offset) * (meanMz - Constants.ProtonMass);
+                }
+                mass = sum / w;
             }
 
             int zLo = matches.Min(m => m.Charge), zHi = matches.Max(m => m.Charge);
@@ -614,6 +628,29 @@ namespace MassSpectrometry
             var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0, logNull,
                 matches.MaxBy(m => intensity[m.PeakIndex]).Charge, decoy);
             return hypothesis with { Score = SmoothScore(hypothesis, intensity, abstaining) };
+        }
+
+        /// <summary>
+        /// The intensity-weighted mean m/z and summed intensity of every usable peak in one charge state's window: positive,
+        /// unclaimed, and charge-unknown or a cluster of this charge, within the relative tolerance of the predicted m/z.
+        /// Real merged charge states on Orbitraps at R 15,000-17,500 are lobed, with one centroid per lobe and the tallest lobe
+        /// changing from scan to scan; reading the tallest alone put thioredoxin about 1.5 Da light, the lobes' mean
+        /// about 0.6 (CSD results/b2_mass_bias). CSD engine v20.
+        /// </summary>
+        private (double MeanMz, double Weight) WindowMean(double mass, int label, double offset, double[] mz, double[] intensity,
+            int[] featureCharge, bool[]? claimed)
+        {
+            double target = mass / (label + offset) + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
+            double w = 0, m = 0;
+            for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
+            {
+                if (!(intensity[i] > 0)) continue;
+                if (featureCharge[i] > 0 && featureCharge[i] != label) continue;
+                if (claimed != null && claimed[i]) continue;
+                w += intensity[i];
+                m += intensity[i] * mz[i];
+            }
+            return (m / w, w);
         }
 
         /// <summary>

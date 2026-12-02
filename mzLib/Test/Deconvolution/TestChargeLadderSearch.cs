@@ -88,6 +88,29 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ALobedChargeStateIsReadAtTheMeanOfItsLobesNotItsTallestOne()
+        {
+            // Real merged charge states on Orbitraps at R 15,000-17,500 are lobed, and the instrument writes one centroid
+            // per lobe: thioredoxin z 10 on an Exploris 240 at 1187.48 (4.45e6) and 1187.81 (2.86e6) around an average-mass
+            // m/z of 1187.56 (CSD results/b2_mass_bias). Taking the tallest lobe reads the mass about 1.5 Da light.
+            // Here every charge state is two lobes, 2.4 Da (in mass) below and 3.6 Da above M, at 0.6 and 0.4 of its
+            // height: their intensity-weighted mean is exactly M.
+            const double mass = 20_000;
+            var peaks = Series(mass, 18, 4, 1e6, 10, 28).SelectMany(p =>
+            {
+                int z = (int)Math.Round(mass / (p.Mz - Proton));
+                return new[] { (p.Mz - 2.4 / z, 0.6 * p.Intensity), (p.Mz + 3.6 / z, 0.4 * p.Intensity) };
+            });
+            var (mz, y) = Spectrum(peaks);
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            // Before engine v20 each lobe set read as its own species (19,997.6 and 20,003.6): a split as well as a bias.
+            Assert.That(found.Select(h => h.AverageMass), Is.EqualTo(new[] { mass }).Within(0.3),
+                string.Join(", ", found.Select(h => h.AverageMass.ToString("F2"))));
+        }
+
+        [Test]
         public void HarmonicsOfALoneSeriesAreNotReported()
         {
             // 2M explains every peak at even charges but predicts empty odd-charge positions; M/2 explains only the
@@ -689,23 +712,29 @@ namespace Test.Deconvolution
         [Test]
         public void TheDimerRuleLeavesChanceDecoysAlone()
         {
-            // In random peaks the target at twice a chance decoy's mass predicts its even charges into empty windows, so it
-            // scores near zero and the rule never fires: as many chance decoys as before.
-            var search = new ChargeLadderSearch(Options() with { MaxNullProbability = 1e-2 });
-            int targets = 0, decoys = 0;
-            for (int seed = 0; seed < 60; seed++)
+            // In random peaks the target at twice a chance decoy's mass has no claimed even charges, so the rule should
+            // almost never fire: the same spectra, with and without it, give the same chance decoys to within 1%.
+            // (A first version of the rule, without the abstaining condition, moved the counts by about 9%.)
+            (int Targets, int Decoys) Count(bool rule)
             {
-                var rng = new Random(1000 + seed);
-                var (mz, y) = Spectrum(Enumerable.Range(0, 600).Select(_ => (500 + 2500 * rng.NextDouble(), 1e4 * Math.Exp(rng.NextDouble() * 2))));
-                foreach (var h in search.Find(mz, y, withDecoys: true))
-                    if (h.IsDecoy) decoys++; else targets++;
+                var search = new ChargeLadderSearch(Options() with { MaxNullProbability = 1e-2, YieldDecoysToDimers = rule });
+                int targets = 0, decoys = 0;
+                for (int seed = 0; seed < 60; seed++)
+                {
+                    var rng = new Random(1000 + seed);
+                    var (mz, y) = Spectrum(Enumerable.Range(0, 600).Select(_ => (500 + 2500 * rng.NextDouble(), 1e4 * Math.Exp(rng.NextDouble() * 2))));
+                    foreach (var h in search.Find(mz, y, withDecoys: true))
+                        if (h.IsDecoy) decoys++; else targets++;
+                }
+                return (targets, decoys);
             }
 
-            // Before the rule: 1,230 targets and 1,260 decoys. A first version of the rule, without the abstaining
-            // condition, moved them to 1,310 and 1,143. With it, 2 of 1,260 chance decoys yield (1,231 and 1,258); this
-            // test first asserted exact equality, which was stricter than the property, symmetry under chance.
-            Assert.That(Math.Abs(decoys - 1260), Is.LessThanOrEqualTo(13), $"targets {targets}, decoys {decoys}: at most 1% of chance decoys yield");
-            Assert.That(Math.Abs(targets - 1230), Is.LessThanOrEqualTo(13), $"targets {targets}, decoys {decoys}");
+            var without = Count(false);
+            var with = Count(true);
+            TestContext.WriteLine($"without the rule {without}, with it {with}");
+
+            Assert.That(Math.Abs(with.Decoys - without.Decoys), Is.LessThanOrEqualTo(0.01 * without.Decoys), $"{without} -> {with}");
+            Assert.That(Math.Abs(with.Targets - without.Targets), Is.LessThanOrEqualTo(0.01 * without.Targets), $"{without} -> {with}");
         }
 
         [Test]
