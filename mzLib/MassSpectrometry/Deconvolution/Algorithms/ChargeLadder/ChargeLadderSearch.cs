@@ -101,9 +101,9 @@ namespace MassSpectrometry
 
             // Each candidate's refinement depends only on the peaks its charge windows looked at, so it is recomputed only
             // when one of those peaks changed; the selection is identical to refining every candidate every round.
-            var cached = new LadderHypothesis?[candidates.Count];
-            var touched = new HashSet<int>[candidates.Count];
-            var dirty = Enumerable.Repeat(true, candidates.Count).ToArray();
+            var cached = new List<LadderHypothesis?>(new LadderHypothesis?[candidates.Count]);
+            var touched = new List<HashSet<int>?>(new HashSet<int>?[candidates.Count]);
+            var dirty = Enumerable.Repeat(true, candidates.Count).ToList();
             for (int round = 0; round < MaxSpecies; round++)
             {
                 LadderHypothesis? best = null;
@@ -124,9 +124,36 @@ namespace MassSpectrometry
                 accepted.Add(best);
                 var changed = Subtract(best, mz, intensity, residual, fz, claimed);
                 for (int c = 0; c < candidates.Count; c++)
-                    if (!dirty[c] && touched[c] != null && touched[c].Overlaps(changed)) dirty[c] = true;
+                    if (!dirty[c] && touched[c] != null && touched[c]!.Overlaps(changed)) dirty[c] = true;
+                foreach (double m in NewCandidates(candidates, mz, residual, fz))
+                {
+                    candidates.Add(m);
+                    cached.Add(null);
+                    touched.Add(null);
+                    dirty.Add(true);
+                }
             }
             return Reported(accepted);
+        }
+
+        /// <summary>
+        /// The local maxima of the vote on the residual that are not already candidates (none within the relative tolerance).
+        /// A species within a vote bin or two of a stronger one is no local maximum of the first vote; once the stronger one
+        /// is subtracted it is, so it competes with its own fractions on equal terms. CSD engine v16.
+        /// </summary>
+        private List<double> NewCandidates(List<double> existing, double[] mz, double[] residual, int[] featureCharge)
+        {
+            var sorted = existing.OrderBy(m => m).ToArray();
+            var fresh = new List<double>();
+            foreach (double m in Candidates(mz, residual, featureCharge))
+            {
+                int i = Array.BinarySearch(sorted, m);
+                if (i < 0) i = ~i;
+                double tol = _options.RelativeTolerance * m;
+                bool near = (i < sorted.Length && sorted[i] - m <= tol) || (i > 0 && m - sorted[i - 1] <= tol);
+                if (!near) fresh.Add(m);
+            }
+            return fresh;
         }
 
         /// <summary>The accepted species within the reported mass range (v15: the search reaches beyond it).</summary>
@@ -166,6 +193,7 @@ namespace MassSpectrometry
                 accepted.Add(best);
                 trace?.Add((best, contenders!.OrderByDescending(c => c.Score).Take(6).ToList()));
                 Subtract(best, mz, intensity, residual, fz, claimed);
+                candidates.AddRange(NewCandidates(candidates, mz, residual, fz));
             }
             return Reported(accepted);
         }
@@ -244,6 +272,7 @@ namespace MassSpectrometry
                     if (best == null) break;
                     accepted.Add(best);
                     Subtract(best, fmz, spectrum, fy, fz, claimed);
+                    candidates.AddRange(NewCandidates(candidates, fmz, fy, fz));
                     prefix.AppendLine($"after round {round}: subtracted {best.AverageMass.ToString("F2", inv)}");
                 }
             }

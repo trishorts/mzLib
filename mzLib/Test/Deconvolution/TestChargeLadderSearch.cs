@@ -367,6 +367,26 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ASpeciesHiddenBesideAStrongerOneIsFoundOnceItIsSubtracted()
+        {
+            // T-sim R140000_R3b_family_high scan 13: 65,461 Da sits 430 ppm (about 1.4 vote bins) above a stronger 65,433 Da,
+            // so it is never a local maximum of the vote and has no candidate. After 65,433 is subtracted, its own charge
+            // states (z85–121) remain; the full series would score 4.1e8, but only its half (32,730 Da, the even charges) has a
+            // candidate, and wins with 1.8e8. CSD engine v16: after each acceptance the residual is voted again and its local
+            // maxima join the candidates.
+            var peaks = Series(65_433.3, 55, 15, 1e8, 22, 90).Concat(Series(65_461.2, 100, 12, 3.5e7, 70, 130));
+            var (mz, y) = Spectrum(peaks);
+            var search = new ChargeLadderSearch(Options() with { MaxCharge = 150 });
+
+            var found = search.Find(mz, y);
+            string list = string.Join(", ", found.Select(h => $"{h.AverageMass:F1} z{h.MinCharge}-{h.MaxCharge} s={h.Score:G3}"));
+
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - 65_433.3) < 5), Is.EqualTo(1), list);
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - 65_461.2) < 5), Is.EqualTo(1), list);
+            Assert.That(found.Where(h => h.AverageMass < 40_000), Is.Empty, "no fractions: " + list);
+        }
+
+        [Test]
         public void PartlyResolvedIsotopesWithCompressedSpacingGiveNoOffByOneMasses()
         {
             // Partly resolved isotope peaks are pulled toward one another, so their spacing reads short and the fitted charge
