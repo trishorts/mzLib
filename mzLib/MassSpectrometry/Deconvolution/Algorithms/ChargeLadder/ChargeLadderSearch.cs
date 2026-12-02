@@ -125,7 +125,7 @@ namespace MassSpectrometry
                 var changed = Subtract(best, mz, intensity, residual, fz, claimed);
                 for (int c = 0; c < candidates.Count; c++)
                     if (!dirty[c] && touched[c] != null && touched[c]!.Overlaps(changed)) dirty[c] = true;
-                foreach (double m in NewCandidates(candidates, mz, residual, fz))
+                foreach (double m in NewCandidates(candidates, accepted, mz, residual, fz))
                 {
                     candidates.Add(m);
                     cached.Add(null);
@@ -139,9 +139,11 @@ namespace MassSpectrometry
         /// <summary>
         /// The local maxima of the vote on the residual that are not already candidates (none within the relative tolerance).
         /// A species within a vote bin or two of a stronger one is no local maximum of the first vote; once the stronger one
-        /// is subtracted it is, so it competes with its own fractions on equal terms. CSD engine v16.
+        /// is subtracted it is, so it competes with its own fractions on equal terms. CSD engine v16. A maximum inside an
+        /// accepted species' own isotope envelope is what its subtraction left, not a new species (v17).
         /// </summary>
-        private List<double> NewCandidates(List<double> existing, double[] mz, double[] residual, int[] featureCharge)
+        private List<double> NewCandidates(List<double> existing, List<LadderHypothesis> accepted, double[] mz, double[] residual,
+            int[] featureCharge)
         {
             var sorted = existing.OrderBy(m => m).ToArray();
             var fresh = new List<double>();
@@ -151,10 +153,16 @@ namespace MassSpectrometry
                 if (i < 0) i = ~i;
                 double tol = _options.RelativeTolerance * m;
                 bool near = (i < sorted.Length && sorted[i] - m <= tol) || (i > 0 && m - sorted[i - 1] <= tol);
-                if (!near) fresh.Add(m);
+                if (!near && !accepted.Any(a => WithinOwnEnvelope(m, a.AverageMass))) fresh.Add(m);
             }
             return fresh;
         }
+
+        /// <summary>Half the width of a species' own isotope envelope: 3σ of the averagine mass spread, σ ≈ 0.0232·√M Da.</summary>
+        internal static double OwnEnvelopeHalfWidth(double mass) => 3 * 0.0232 * Math.Sqrt(mass);
+
+        /// <summary>Whether a mass lies inside an accepted species' own isotope envelope (CSD engine v17).</summary>
+        internal static bool WithinOwnEnvelope(double mass, double accepted) => Math.Abs(mass - accepted) <= OwnEnvelopeHalfWidth(accepted);
 
         /// <summary>The accepted species within the reported mass range (v15: the search reaches beyond it).</summary>
         private List<LadderHypothesis> Reported(List<LadderHypothesis> accepted) =>
@@ -193,7 +201,7 @@ namespace MassSpectrometry
                 accepted.Add(best);
                 trace?.Add((best, contenders!.OrderByDescending(c => c.Score).Take(6).ToList()));
                 Subtract(best, mz, intensity, residual, fz, claimed);
-                candidates.AddRange(NewCandidates(candidates, mz, residual, fz));
+                candidates.AddRange(NewCandidates(candidates, accepted, mz, residual, fz));
             }
             return Reported(accepted);
         }
@@ -212,7 +220,7 @@ namespace MassSpectrometry
         {
             var fit = Fit(h, residual);
             var changed = new HashSet<int>();
-            double ownMass = 3 * 0.0232 * Math.Sqrt(h.AverageMass);
+            double ownMass = OwnEnvelopeHalfWidth(h.AverageMass);
             void Reduce(int j, double keep)
             {
                 if (!claimed[j]) { claimed[j] = true; changed.Add(j); }
@@ -272,7 +280,7 @@ namespace MassSpectrometry
                     if (best == null) break;
                     accepted.Add(best);
                     Subtract(best, fmz, spectrum, fy, fz, claimed);
-                    candidates.AddRange(NewCandidates(candidates, fmz, fy, fz));
+                    candidates.AddRange(NewCandidates(candidates, accepted, fmz, fy, fz));
                     prefix.AppendLine($"after round {round}: subtracted {best.AverageMass.ToString("F2", inv)}");
                 }
             }
@@ -540,7 +548,7 @@ namespace MassSpectrometry
             double halfWindow = _options.LocalDensityHalfWindow;
             // v3: the series' own isotope envelope (±3σ of the averagine mass spread, σ ≈ 0.0232·√M Da, at that charge) is
             // not crowding; only the rest of the neighbourhood is counted.
-            double ownMass = 3 * 0.0232 * Math.Sqrt(mass);
+            double ownMass = OwnEnvelopeHalfWidth(mass);
             var neighbours = new List<double[]>(n); // per window: neighbour intensities, ascending
             var widths = new double[n];
             var spans = new double[n];

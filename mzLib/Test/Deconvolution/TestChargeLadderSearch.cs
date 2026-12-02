@@ -386,6 +386,20 @@ namespace Test.Deconvolution
             Assert.That(found.Where(h => h.AverageMass < 40_000), Is.Empty, "no fractions: " + list);
         }
 
+        [TestCase(8_750, 5, true)]
+        [TestCase(8_750, -6, true)]
+        [TestCase(8_750, 16, false)]
+        [TestCase(65_433, 15, true)]
+        [TestCase(65_433, 28, false)]
+        public void AReVoteCandidateInsideAnAcceptedSpeciesEnvelopeIsItsLeftover(double accepted, double offset, bool leftover)
+        {
+            // T-sim R70000_R2_family_*: v16's residual re-vote turned what each subtraction left inside an accepted species'
+            // own isotope envelope into new candidates, reported 2–8 Da from it (family_high splits 7 → 52; members are
+            // 16–80 Da apart). CSD engine v17: a re-vote candidate within ± 3σ of the averagine mass spread of an accepted
+            // species (the width Subtract walks) is its leftover. The v16 case, 65,461 beside 65,433 (28 Da), is not.
+            Assert.That(ChargeLadderSearch.WithinOwnEnvelope(accepted + offset, accepted), Is.EqualTo(leftover));
+        }
+
         [Test]
         public void PartlyResolvedIsotopesWithCompressedSpacingGiveNoOffByOneMasses()
         {
