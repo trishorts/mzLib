@@ -211,6 +211,66 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TheSimulatedResolvedFamilyScanKeepsTheOxidisedFormApart()
+        {
+            // T-sim v1.2 R140000_R2_family_high, scan 18: a proteoform family at 8,748.7 Da with an oxidised form 16.0 Da
+            // heavier (half the signal). +15.995 Da is 15.94 isotope spacings, so at z 8 the oxidised form's isotopes lie
+            // within 7 ppm of the base's isotope lattice, and the base's faint last isotopes reach its first. Until v22 the
+            // walk ran on through both into one 32-isotope cluster, read as 8,754.7 Da (CSD results/a5_fdr, v20 at 140k).
+            string path = System.IO.Path.Combine(TestContext.CurrentContext.TestDirectory, "Deconvolution", "TestData",
+                "TSim_R140000_R2_family_high_scan18.tsv");
+            var rows = System.IO.File.ReadLines(path).Where(l => l.Length > 0 && l[0] != '#' && !l.StartsWith("mz"))
+                .Select(l => l.Split('\t')).Select(f => (double.Parse(f[0], System.Globalization.CultureInfo.InvariantCulture),
+                    double.Parse(f[1], System.Globalization.CultureInfo.InvariantCulture))).ToList();
+            var (mz, y) = Spectrum(rows);
+            var v0 = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+
+            var found = new ChargeLadderSearch(v0).Find(mz, y);
+
+            string all = string.Join(", ", found.Select(h => $"{h.AverageMass:F2} ({h.Score:G2})"));
+            var bas = found.Where(h => Math.Abs(h.AverageMass - 8_748.72) < 1).ToList();
+            var ox = found.Where(h => Math.Abs(h.AverageMass - 8_764.74) < 1).ToList();
+            Assert.That(bas, Has.Count.EqualTo(1), "base: " + all);
+            Assert.That(ox, Has.Count.EqualTo(1), "oxidised: " + all);
+            Assert.That(found.Any(h => h.AverageMass > 8_752 && h.AverageMass < 8_761), Is.False, "an in-between mass: " + all);
+            Assert.That(bas[0].Score, Is.GreaterThan(ox[0].Score), "the base carries twice the oxidised form's signal: " + all);
+        }
+
+        [Test]
+        public void TwoResolvedEnvelopesJoinedByTheirTailsOnOneLatticeAreTwoSpecies()
+        {
+            // The same situation, synthetic: 8,748.7 Da at z 6–11 and its oxidised form (+16.0 Da, half height) at z 5–10,
+            // isotopes resolved, envelopes down to a thousandth of their apex so that their tails meet. Where the two tails
+            // meet, an isotope of each lies about 4 ppm from the other; at R 140k (FWHM about 17 ppm there) an instrument
+            // centroids them as one peak, as it does in the T-sim scan, so peaks within 10 ppm are merged here too.
+            const double m = 8_748.72, ox = m + 15.995;
+            double sigma = 0.0232 * Math.Sqrt(m);
+            var peaks = Enumerable.Range(6, 6).SelectMany(z => Resolved(m, z, 1e8 * Math.Exp(-0.5 * Math.Pow((z - 8.0) / 2.1, 2)), sigma))
+                .Concat(Enumerable.Range(5, 6).SelectMany(z => Resolved(ox, z, 5e7 * Math.Exp(-0.5 * Math.Pow((z - 7.0) / 1.9, 2)), sigma)))
+                .OrderBy(p => p.Mz).ToList();
+            var merged = new List<(double Mz, double Intensity)>();
+            foreach (var p in peaks)
+            {
+                if (merged.Count > 0 && p.Mz - merged[^1].Mz <= 10e-6 * p.Mz)
+                {
+                    var q = merged[^1];
+                    double w = q.Intensity + p.Intensity;
+                    merged[^1] = ((q.Mz * q.Intensity + p.Mz * p.Intensity) / w, w);
+                }
+                else merged.Add(p);
+            }
+            var (mz, y) = Spectrum(merged);
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            string all = string.Join(", ", found.Select(h => $"{h.AverageMass:F2} z{h.MinCharge}-{h.MaxCharge}"));
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - m) < 1), Is.EqualTo(1), "base: " + all);
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - ox) < 1), Is.EqualTo(1), "oxidised: " + all);
+            Assert.That(found, Has.Count.EqualTo(2), "nothing else: " + all);
+        }
+
+        [Test]
         public void AResolvedMonomerOnEveryOtherIsotopeOfItsDimerIsFound()
         {
             // The same situation, synthetic: M 3,441.88 Da at z 1–4 and 2M at z 2–8 at a sixth of M's height per isotope

@@ -834,6 +834,8 @@ namespace MassSpectrometry
                 if (best == null) continue;
                 // v6: every other (or every third) isotope of a higher charge also walks as a cluster; it is not made.
                 if (HasPeaksBetweenIsotopes(best, spacing / bestZ, mz, intensity)) continue;
+                // v22: two envelopes on one isotope lattice, joined by their tails, are two species; keep the starting one.
+                (best, bestSteps) = SeparateJoinedEnvelopes(best, bestSteps!, bestZ, mz, intensity);
                 foreach (int j in best) assigned[j] = true;
                 double w = best.Sum(j => intensity[j]);
                 // v11: a cluster walked at a tolerance tighter than the configured one (spacing under three configured
@@ -873,6 +875,52 @@ namespace MassSpectrometry
                 if (!assigned[i] && intensity[i] > 0) features.Add((mz[i], intensity[i], 0));
             features.Sort((a, b) => a.Mz.CompareTo(b.Mz));
             return (features.Select(f => f.Mz).ToArray(), features.Select(f => f.Y).ToArray(), features.Select(f => f.Z).ToArray());
+        }
+
+        /// <summary>
+        /// How far below the strongest member on each side a run of cluster members must fall for the walk to have joined
+        /// two envelopes there. A single species' envelope is unimodal; an isotope at under a tenth of its maximum on both
+        /// sides is where two envelopes' tails meet.
+        /// </summary>
+        internal const double ValleyDepth = 10;
+
+        /// <summary>
+        /// The part of a walked cluster that holds its starting peak (step 0), once it is cut where it joins two envelopes
+        /// (CSD engine v22). A proteoform and its oxidised form (+15.995 Da, 15.94 isotope spacings) or its water loss
+        /// (−18.011 Da, −17.95) sit on one isotope lattice within a few ppm; at high resolving power their faint tails meet
+        /// and the walk ran on through both, giving one cluster read at an in-between mass (T-sim v1.2
+        /// R140000_R2_family_high: 8,754.7 Da from 8,748.7 and 8,764.7). The cut is made at the faintest member of a run of
+        /// at least two consecutive members each under 1/<see cref="ValleyDepth"/> of the strongest member on both sides,
+        /// and only when both sides are clusters in their own right (enough isotopes for their mass, as in v5). A single
+        /// weak isotope between strong ones (a dimer's isotopes between its monomer's, v21) is no such run.
+        /// </summary>
+        private (List<int> Members, List<int> Steps) SeparateJoinedEnvelopes(List<int> members, List<int> steps, int z, double[] mz, double[] intensity)
+        {
+            var order = Enumerable.Range(0, members.Count).OrderBy(q => steps[q]).ToList();
+            var m = order.Select(q => members[q]).ToList();
+            var s = order.Select(q => steps[q]).ToList();
+            bool Viable(List<int> part)
+            {
+                if (part.Count < _options.MinClusterIsotopes) return false;
+                double partMz = part.Sum(j => intensity[j] * mz[j]) / part.Sum(j => intensity[j]);
+                return part.Count >= Math.Ceiling(0.5 * ExpectedIsotopes(z * (partMz - Constants.ProtonMass)));
+            }
+            while (true)
+            {
+                int n = m.Count;
+                var leftMax = new double[n];
+                var rightMax = new double[n];
+                for (int a = 1; a < n; a++) leftMax[a] = Math.Max(leftMax[a - 1], intensity[m[a - 1]]);
+                for (int b = n - 2; b >= 0; b--) rightMax[b] = Math.Max(rightMax[b + 1], intensity[m[b + 1]]);
+                bool Faint(int v) => v > 0 && v < n - 1 && intensity[m[v]] * ValleyDepth <= Math.Min(leftMax[v], rightMax[v]);
+                int cut = -1;
+                foreach (int v in Enumerable.Range(1, Math.Max(0, n - 2)).Where(v => Faint(v) && (Faint(v - 1) || Faint(v + 1)))
+                             .OrderBy(v => intensity[m[v]]))
+                    if (Viable(m.GetRange(0, v)) && Viable(m.GetRange(v + 1, n - v - 1))) { cut = v; break; }
+                if (cut < 0) return (m, s);
+                if (s.IndexOf(0) < cut) { m = m.GetRange(0, cut); s = s.GetRange(0, cut); }
+                else { m = m.GetRange(cut + 1, n - cut - 1); s = s.GetRange(cut + 1, n - cut - 1); }
+            }
         }
 
         /// <summary>One feature from a cluster's members, each carrying the given share of its intensity.</summary>
