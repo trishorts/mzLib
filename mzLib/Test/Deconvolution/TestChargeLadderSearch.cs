@@ -301,6 +301,29 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ARunOfContaminatedChargeStatesDoesNotBendTheFit()
+        {
+            // T-sim R17500_R3b_single_high scan 9 after the strongest species was subtracted: a 61,972 Da series (peak ~z50)
+            // with a run of three contaminated charge states (z26–28, ~25× the curve) besides isolated ones. The run escapes
+            // the neighbour cap and drags the first fit so far that no point sits twice above it, so v10's trimming never
+            // starts: the fit predicted 7.3e4 at z21 against 1.1e3 observed, M scored 3.6e3, and M/2 (no concave fit, so the
+            // fallback score) won with 5.7e5. CSD engine v13: before fitting, charge states more than twice the median of
+            // their neighbourhood (z ± 3) are set aside.
+            var contamination = new Dictionary<int, double> { [23] = 3e5, [26] = 1.7e5, [27] = 9.6e4, [28] = 1.1e5, [40] = 1.9e5,
+                [67] = 1.55e5, [69] = 4.2e5, [78] = 5.4e5, [99] = 3e5, [108] = 1e5 };
+            var series = Series(61_972, 50, 14, 2.5e4, 21, 116)
+                .Select((p, q) => (p.Mz, p.Intensity + contamination.GetValueOrDefault(21 + q)));
+            var (mz, y) = Spectrum(series);
+            var search = new ChargeLadderSearch(Options() with { MaxCharge = 150 });
+
+            var found = search.Find(mz, y);
+            string list = string.Join(", ", found.Select(h => $"{h.AverageMass:F1} z{h.MinCharge}-{h.MaxCharge} s={h.Score:G3}"));
+
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - 61_972) < 2), Is.EqualTo(1), search.Explain(61_972, mz, y).Split('\n')[0] + " | " + list);
+            Assert.That(found, Has.Count.EqualTo(1), list);
+        }
+
+        [Test]
         public void PartlyResolvedIsotopesWithCompressedSpacingGiveNoOffByOneMasses()
         {
             // Partly resolved isotope peaks are pulled toward one another, so their spacing reads short and the fitted charge

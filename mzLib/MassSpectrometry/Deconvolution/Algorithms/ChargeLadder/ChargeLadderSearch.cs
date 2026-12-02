@@ -305,6 +305,16 @@ namespace MassSpectrometry
         private static (double A, double B, double C)? SmoothCoefficients(Dictionary<int, double> own)
         {
             var points = own.Where(p => p.Value > 0).Select(p => (Z: (double)p.Key, Y: p.Value)).ToList();
+            // v13: a run of up to three contaminated charge states escapes the neighbour cap and drags the first fit so far
+            // that none sits twice above it. Before fitting, set aside those more than twice the median of their
+            // neighbourhood (z ± 3); a smooth distribution never is, and a run of three still leaves the median clean.
+            var clean = points.Where(p =>
+            {
+                var near = points.Where(q => Math.Abs(q.Z - p.Z) <= 3).Select(q => q.Y).OrderBy(v => v).ToList();
+                double median = near.Count % 2 == 1 ? near[near.Count / 2] : 0.5 * (near[near.Count / 2 - 1] + near[near.Count / 2]);
+                return p.Y <= 2 * median;
+            }).ToList();
+            if (clean.Count >= 3) points = clean;
             // v10: a co-eluting species adds to a charge state, never subtracts, so contamination sits above the curve. Refit
             // without the charge states more than twice above it until the set no longer changes (at most five passes);
             // adjacent contaminated pairs, which the neighbour cap cannot clip, no longer bend the fit.
