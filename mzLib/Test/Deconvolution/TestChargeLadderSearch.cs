@@ -106,6 +106,31 @@ namespace Test.Deconvolution
             Assert.That(found.Count(h => Math.Abs(h.AverageMass - 30_000) < 300), Is.EqualTo(1), "the shoulders are not a second species");
         }
 
+        [TestCase(1)]
+        [TestCase(2)]
+        [TestCase(3)]
+        public void TheRefinementCacheChangesNothing(int seed)
+        {
+            // Mixtures of overlapping series plus noise: the cached selection must equal refining everything every round.
+            var rng = new Random(seed);
+            var peaks = new List<(double Mz, double Intensity)>();
+            for (int s = 0; s < 6; s++)
+            {
+                double mass = 5_000 + 45_000 * rng.NextDouble();
+                double muZ = 0.0009 * mass;
+                peaks.AddRange(Series(mass, muZ, 0.22 * muZ, 1e5 + 1e6 * rng.NextDouble(), Math.Max(1, (int)(muZ * 0.5)), (int)(muZ * 1.6)));
+            }
+            peaks.AddRange(Enumerable.Range(0, 200).Select(_ => (500 + 2500 * rng.NextDouble(), 2e4 * rng.NextDouble())));
+            var (mz, y) = Spectrum(peaks.Where(p => p.Mz >= 500 && p.Mz <= 3000));
+
+            var search = new ChargeLadderSearch(Options());
+            var cached = search.Find(mz, y).Select(h => (h.AverageMass, h.MinCharge, h.MaxCharge, h.Score)).ToList();
+            var reference = search.FindWithoutCache(mz, y).Select(h => (h.AverageMass, h.MinCharge, h.MaxCharge, h.Score)).ToList();
+
+            Assert.That(cached, Is.Not.Empty);
+            Assert.That(cached, Is.EqualTo(reference));
+        }
+
         [Test]
         public void UniformNoiseGivesNoSpecies()
         {

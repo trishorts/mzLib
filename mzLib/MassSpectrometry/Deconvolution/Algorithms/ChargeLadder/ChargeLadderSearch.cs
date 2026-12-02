@@ -83,38 +83,90 @@ namespace MassSpectrometry
             double maxLog = Math.Log(_options.MaxNullProbability);
             var residual = (double[])intensity.Clone();
             var accepted = new List<LadderHypothesis>();
+
+            // Each candidate's refinement depends only on the peaks its charge windows looked at, so it is recomputed only
+            // when one of those peaks changed; the selection is identical to refining every candidate every round.
+            var cached = new LadderHypothesis?[candidates.Count];
+            var touched = new HashSet<int>[candidates.Count];
+            var dirty = Enumerable.Repeat(true, candidates.Count).ToArray();
             for (int round = 0; round < MaxSpecies; round++)
             {
                 LadderHypothesis? best = null;
-                double[]? bestFit = null;
-                foreach (double m in candidates)
+                for (int c = 0; c < candidates.Count; c++)
                 {
-                    var h = Refine(m, mz, residual, density);
+                    if (dirty[c])
+                    {
+                        touched[c] = new HashSet<int>();
+                        cached[c] = Refine(candidates[c], mz, residual, density, touched[c]);
+                        dirty[c] = false;
+                    }
+                    var h = cached[c];
                     if (h == null || h.LogNullProbability > maxLog || h.Score <= 0) continue;
                     if (accepted.Any(a => Math.Abs(a.AverageMass - h.AverageMass) <= _options.RelativeTolerance * a.AverageMass)) continue;
-                    if (best == null || h.Score > best.Score) { best = h; bestFit = Fit(h, residual); }
+                    if (best == null || h.Score > best.Score) best = h;
                 }
                 if (best == null) break;
                 accepted.Add(best);
                 // Remove what the species explains; a peak left with under a twentieth of its intensity is spent.
+                var fit = Fit(best, residual);
+                var changed = new HashSet<int>();
                 for (int k = 0; k < best.Matches.Count; k++)
                 {
                     int i = best.Matches[k].PeakIndex;
-                    residual[i] = Math.Max(0, residual[i] - bestFit![k]);
+                    double before = residual[i];
+                    residual[i] = Math.Max(0, residual[i] - fit[k]);
                     if (residual[i] < 0.05 * intensity[i]) residual[i] = 0;
+                    if (residual[i] != before) changed.Add(i);
                 }
+                for (int c = 0; c < candidates.Count; c++)
+                    if (!dirty[c] && touched[c] != null && touched[c].Overlaps(changed)) dirty[c] = true;
             }
             return accepted;
         }
 
         private const int MaxSpecies = 500;
 
+        /// <summary>
+        /// The same selection without the refinement cache: every candidate is refined again every round. Kept as the
+        /// reference the cached <see cref="Find"/> is tested against.
+        /// </summary>
+        internal List<LadderHypothesis> FindWithoutCache(double[] mz, double[] intensity)
+        {
+            if (mz.Length == 0) return new List<LadderHypothesis>();
+            var candidates = Candidates(mz, intensity);
+            double density = PeakDensity(mz, intensity);
+            double maxLog = Math.Log(_options.MaxNullProbability);
+            var residual = (double[])intensity.Clone();
+            var accepted = new List<LadderHypothesis>();
+            for (int round = 0; round < MaxSpecies; round++)
+            {
+                LadderHypothesis? best = null;
+                foreach (double m in candidates)
+                {
+                    var h = Refine(m, mz, residual, density, null);
+                    if (h == null || h.LogNullProbability > maxLog || h.Score <= 0) continue;
+                    if (accepted.Any(a => Math.Abs(a.AverageMass - h.AverageMass) <= _options.RelativeTolerance * a.AverageMass)) continue;
+                    if (best == null || h.Score > best.Score) best = h;
+                }
+                if (best == null) break;
+                accepted.Add(best);
+                var fit = Fit(best, residual);
+                for (int k = 0; k < best.Matches.Count; k++)
+                {
+                    int i = best.Matches[k].PeakIndex;
+                    residual[i] = Math.Max(0, residual[i] - fit[k]);
+                    if (residual[i] < 0.05 * intensity[i]) residual[i] = 0;
+                }
+            }
+            return accepted;
+        }
+
         /// <summary>Every refined, significant hypothesis on the unsubtracted spectrum, best first (diagnostics and tests).</summary>
         internal List<LadderHypothesis> Hypotheses(double[] mz, double[] intensity)
         {
             double density = PeakDensity(mz, intensity);
             double maxLog = Math.Log(_options.MaxNullProbability);
-            return Candidates(mz, intensity).Select(m => Refine(m, mz, intensity, density)).Where(h => h != null).Select(h => h!)
+            return Candidates(mz, intensity).Select(m => Refine(m, mz, intensity, density, null)).Where(h => h != null).Select(h => h!)
                 .Where(h => h.LogNullProbability <= maxLog)
                 .OrderByDescending(h => h.Score).ToList();
         }
@@ -223,12 +275,14 @@ namespace MassSpectrometry
         }
 
         /// <summary>The series a candidate mass explains: the strongest peak near each charge state, and the refined mass.</summary>
-        private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, double density)
+        /// <param name="touched">When given, collects every peak any charge window looked at, so a caller can tell
+        /// whether the result can change after peaks are modified.</param>
+        private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, double density, HashSet<int>? touched)
         {
             List<(int Charge, int PeakIndex)> matches = new();
             for (int iteration = 0; iteration < 3; iteration++)
             {
-                matches = Match(mass, mz, intensity);
+                matches = Match(mass, mz, intensity, touched);
                 if (matches.Count < _options.MinCharges) return null;
                 double w = matches.Sum(m => intensity[m.PeakIndex]);
                 mass = matches.Sum(m => intensity[m.PeakIndex] * m.Charge * (mz[m.PeakIndex] - Constants.ProtonMass)) / w;
@@ -270,7 +324,7 @@ namespace MassSpectrometry
         /// (single missing charges allowed) that holds the most matched intensity. A real species' charge states are
         /// contiguous; matches scattered over the whole charge range are coincidences.
         /// </summary>
-        private List<(int Charge, int PeakIndex)> Match(double mass, double[] mz, double[] intensity)
+        private List<(int Charge, int PeakIndex)> Match(double mass, double[] mz, double[] intensity, HashSet<int>? touched)
         {
             var all = new List<(int Charge, int PeakIndex)>();
             for (int z = _options.MinCharge; z <= _options.MaxCharge; z++)
@@ -280,7 +334,10 @@ namespace MassSpectrometry
                 int lo = LowerBound(mz, target - tol);
                 int best = -1;
                 for (int i = lo; i < mz.Length && mz[i] <= target + tol; i++)
+                {
+                    touched?.Add(i);
                     if (intensity[i] > 0 && (best < 0 || intensity[i] > intensity[best])) best = i;
+                }
                 if (best >= 0) all.Add((z, best));
             }
 
