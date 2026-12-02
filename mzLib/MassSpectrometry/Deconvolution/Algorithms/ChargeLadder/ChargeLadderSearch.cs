@@ -237,7 +237,7 @@ namespace MassSpectrometry
             var h = Refine(mass, fmz, fy, spectrum, fz, afterRounds > 0 ? claimed : null, null);
             if (h == null)
             {
-                var raw = Match(mass, fmz, fy, fz, null);
+                var raw = Match(mass, fmz, fy, fz, null, null);
                 int unclaimed = raw.Count(m => !claimed[m.PeakIndex]);
                 return prefix + $"{mass.ToString("F2", inv)}: no hypothesis ({raw.Count} contiguous matches, {unclaimed} unclaimed)" + Environment.NewLine;
             }
@@ -353,23 +353,14 @@ namespace MassSpectrometry
         /// The score of a series: Σ over its charge range of 2·min(observed, fitted) − fitted. A charge state the smooth
         /// distribution predicts but the spectrum lacks counts against the series by its predicted intensity, so a
         /// harmonic (2M predicting empty odd charges) scores low. Without a peaked fit, explained × fraction present.
-        /// An unmatched charge whose window holds a peak an accepted species claimed is skipped: that species took the
-        /// signal there, so the window says nothing about this one (v8; a true 2M's even charges, taken by M).
+        /// Charges in <paramref name="masked"/> are skipped: an accepted species took the signal there, so the window says
+        /// nothing about this one (v8/v12; a true 2M's even charges, taken by M).
         /// </summary>
-        private double SmoothScore(LadderHypothesis h, double[] mz, double[] intensity, bool[]? claimed)
+        private static double SmoothScore(LadderHypothesis h, double[] intensity, IReadOnlySet<int> masked)
         {
             var observed = OwnIntensities(h, intensity);
             var c = SmoothCoefficients(observed);
             int informative = h.MaxCharge - h.MinCharge + 1;
-            var masked = new HashSet<int>();
-            if (claimed != null)
-                for (int z = h.MinCharge; z <= h.MaxCharge; z++)
-                {
-                    if (observed.ContainsKey(z)) continue;
-                    double target = h.AverageMass / z + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
-                    for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
-                        if (claimed[i]) { masked.Add(z); break; }
-                }
             if (c == null)
                 return observed.Values.Sum() * h.Matches.Count / (informative - masked.Count);
             double score = 0;
@@ -432,37 +423,45 @@ namespace MassSpectrometry
         /// whether the result can change after peaks are modified.</param>
         /// <param name="spectrum">The unsubtracted intensities: the null probability's neighbourhood is read from them, so it
         /// does not change as other species are subtracted and the refinement cache stays exact.</param>
-        /// <param name="claimed">Peaks accepted species have claimed (null: none). A hypothesis needs MinCharges matches
-        /// outside them (v8), so the leftovers of a claimed series do not become its harmonic.</param>
+        /// <param name="claimed">Peaks accepted species have claimed (null: none). They are never matched, and a charge
+        /// window holding one abstains from the null probability and the score (v12): the accepted species explains that
+        /// window, so it is evidence neither for nor against this one. A harmonic of an accepted species, whose windows all
+        /// hold its peaks, is left with no evidence; a true 2M keeps its odd charges.</param>
         private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, double[] spectrum, int[] featureCharge,
             bool[]? claimed, HashSet<int>? touched)
         {
             List<(int Charge, int PeakIndex)> matches = new();
             for (int iteration = 0; iteration < 3; iteration++)
             {
-                matches = Match(mass, mz, intensity, featureCharge, touched);
+                matches = Match(mass, mz, intensity, featureCharge, claimed, touched);
                 // A charge state fixed by a resolved isotope cluster counts twice toward MinCharges (v4).
                 if (matches.Count + matches.Count(m => featureCharge[m.PeakIndex] > 0) < _options.MinCharges) return null;
                 double w = matches.Sum(m => intensity[m.PeakIndex]);
                 mass = matches.Sum(m => intensity[m.PeakIndex] * m.Charge * (mz[m.PeakIndex] - Constants.ProtonMass)) / w;
             }
 
+            int zLo = matches.Min(m => m.Charge), zHi = matches.Max(m => m.Charge);
+            var abstaining = new HashSet<int>();
             if (claimed != null)
             {
-                var own = matches.Where(m => !claimed[m.PeakIndex]).ToList();
-                if (own.Count + own.Count(m => featureCharge[m.PeakIndex] > 0) < _options.MinCharges) return null;
+                var matched = matches.Select(m => m.Charge).ToHashSet();
+                for (int z = zLo; z <= zHi; z++)
+                {
+                    if (matched.Contains(z)) continue;
+                    double target = mass / z + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
+                    for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
+                        if (claimed[i]) { abstaining.Add(z); break; }
+                }
             }
-
-            int zLo = matches.Min(m => m.Charge), zHi = matches.Max(m => m.Charge);
             int missing = (zHi - zLo + 1) - matches.Count;
             double explained = matches.Sum(m => intensity[m.PeakIndex]);
             // Two or more charge states fixed by resolved isotope clusters are not chance (v4).
             double logNull = matches.Count(m => featureCharge[m.PeakIndex] > 0) >= 2
                 ? double.NegativeInfinity
-                : LogNullProbability(mass, zLo, zHi, matches.Select(m => intensity[m.PeakIndex]).ToList(), mz, spectrum);
+                : LogNullProbability(mass, zLo, zHi, abstaining, matches.Select(m => intensity[m.PeakIndex]).ToList(), mz, spectrum);
             var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0, logNull,
                 matches.MaxBy(m => intensity[m.PeakIndex]).Charge);
-            return hypothesis with { Score = SmoothScore(hypothesis, mz, intensity, claimed) };
+            return hypothesis with { Score = SmoothScore(hypothesis, intensity, abstaining) };
         }
 
         /// <summary>
@@ -476,9 +475,12 @@ namespace MassSpectrometry
         /// neighbour of that intensity counts, as in v3; a series far above its neighbours is no longer taken for chance
         /// because weak peaks crowd it (CSD engine v7).
         /// </summary>
-        private double LogNullProbability(double mass, int zLo, int zHi, IReadOnlyList<double> matchedIntensities, double[] mz, double[] intensity)
+        private double LogNullProbability(double mass, int zLo, int zHi, IReadOnlySet<int> abstaining, IReadOnlyList<double> matchedIntensities,
+            double[] mz, double[] intensity)
         {
-            int n = zHi - zLo + 1;
+            // v12: windows an accepted species explains abstain; the binomial runs over the rest.
+            var windows = Enumerable.Range(zLo, zHi - zLo + 1).Where(z => !abstaining.Contains(z)).ToList();
+            int n = windows.Count;
             double halfWindow = _options.LocalDensityHalfWindow;
             // v3: the series' own isotope envelope (±3σ of the averagine mass spread, σ ≈ 0.0232·√M Da, at that charge) is
             // not crowding; only the rest of the neighbourhood is counted.
@@ -486,8 +488,9 @@ namespace MassSpectrometry
             var neighbours = new List<double[]>(n); // per window: neighbour intensities, ascending
             var widths = new double[n];
             var spans = new double[n];
-            for (int z = zLo; z <= zHi; z++)
+            for (int w = 0; w < n; w++)
             {
+                int z = windows[w];
                 double target = mass / z + Constants.ProtonMass;
                 double own = Math.Min(halfWindow * 0.9, ownMass / z + _options.RelativeTolerance * target);
                 var near = new List<double>();
@@ -495,8 +498,8 @@ namespace MassSpectrometry
                     if (Math.Abs(mz[i] - target) >= own && intensity[i] > 0) near.Add(intensity[i]);
                 near.Sort();
                 neighbours.Add(near.ToArray());
-                widths[z - zLo] = 2 * _options.RelativeTolerance * target;
-                spans[z - zLo] = 2 * (halfWindow - own);
+                widths[w] = 2 * _options.RelativeTolerance * target;
+                spans[w] = 2 * (halfWindow - own);
             }
 
             var thresholds = matchedIntensities.Where(v => v > 0).Distinct().OrderBy(v => v).ToList();
@@ -533,7 +536,8 @@ namespace MassSpectrometry
         /// (single missing charges allowed) that holds the most matched intensity. A real species' charge states are
         /// contiguous; matches scattered over the whole charge range are coincidences.
         /// </summary>
-        private List<(int Charge, int PeakIndex)> Match(double mass, double[] mz, double[] intensity, int[] featureCharge, HashSet<int>? touched)
+        private List<(int Charge, int PeakIndex)> Match(double mass, double[] mz, double[] intensity, int[] featureCharge, bool[]? claimed,
+            HashSet<int>? touched)
         {
             var all = new List<(int Charge, int PeakIndex)>();
             for (int z = _options.MinCharge; z <= _options.MaxCharge; z++)
@@ -546,6 +550,7 @@ namespace MassSpectrometry
                 {
                     touched?.Add(i);
                     if (featureCharge[i] > 0 && featureCharge[i] != z) continue; // a cluster matches only at its own charge
+                    if (claimed != null && claimed[i]) continue; // v12: what an accepted species explains is not evidence
                     if (intensity[i] > 0 && (best < 0 || intensity[i] > intensity[best])) best = i;
                 }
                 if (best >= 0) all.Add((z, best));
