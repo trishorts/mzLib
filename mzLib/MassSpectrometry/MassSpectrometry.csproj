@@ -23,6 +23,9 @@
 	<ItemGroup>
 		<InternalsVisibleTo Include="Development" />
 		<InternalsVisibleTo Include="Test" />
+		<!-- CSD project prototype hook (branch csd/engine only): lets the CsdBench harness run internal prototypes such as
+		     ChargeLadderSearch before their public API is settled. Remove before any PR to smith. -->
+		<InternalsVisibleTo Include="CsdBench" />
 	</ItemGroup>
 
 	<ItemGroup>
