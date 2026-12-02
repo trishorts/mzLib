@@ -19,10 +19,13 @@ public sealed class GridRasterizer
         IPeakWidthModel widthModel,
         double[] scanTimes,
         int pointsPerSigma = 3,
-        double mzPaddingInSigmas = 6.0)
+        double mzPaddingInSigmas = 6.0,
+        ChargeStateCoalescence? coalescence = null)
     {
+        // The grid spans every isotopologue plus padding, which also covers a coalesced charge state: its peak sits at
+        // the envelope mean and is narrower than the envelope's span.
         var mzGrid = BuildMzGrid(proteoforms, minCharge, maxCharge, widthModel, pointsPerSigma, mzPaddingInSigmas);
-        var model = new ForwardModel(proteoforms, minCharge, maxCharge, widthModel);
+        var model = new ForwardModel(proteoforms, minCharge, maxCharge, widthModel, coalescence);
         return new RasterizedScanGrid((double[])scanTimes.Clone(), mzGrid, model.Rasterize(scanTimes, mzGrid));
     }
 
