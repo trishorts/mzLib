@@ -211,6 +211,29 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void AJaggedLoneEnvelopeIsNotTakenForTwoSpecies()
+        {
+            // T-sim v1.2 R140000_R2_single_high, scan 3: six lone species. 8,073.2 Da at z 12 has a jagged envelope
+            // (isotopes 4 and 7 at 3.1e8 and 2.8e8, a dip of 1.2e8-1.6e8 between), so the phase holding those two carried
+            // 3.1x its neighbours' prediction in sum, while its other members read 0.2-1.2x. v21 split it, and a third of
+            // 8,073 (2,691.2 Da) was reported from the z 4 feature it made. A second species must show on most members.
+            string path = System.IO.Path.Combine(TestContext.CurrentContext.TestDirectory, "Deconvolution", "TestData",
+                "TSim_R140000_R2_single_high_scan3.tsv");
+            var rows = System.IO.File.ReadLines(path).Where(l => l.Length > 0 && l[0] != '#' && !l.StartsWith("mz"))
+                .Select(l => l.Split('\t')).Select(f => (double.Parse(f[0], System.Globalization.CultureInfo.InvariantCulture),
+                    double.Parse(f[1], System.Globalization.CultureInfo.InvariantCulture))).ToList();
+            var (mz, y) = Spectrum(rows);
+            var v0 = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+
+            var masses = new ChargeLadderSearch(v0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 8_073.18) < 1), Is.True, "8,073 lost: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 8_073.18 / 3) < 2 || Math.Abs(x - 8_073.18 / 2) < 2), Is.False, "a fraction of 8,073: " + all);
+        }
+
+        [Test]
         public void TheSimulatedResolvedFamilyScanKeepsTheOxidisedFormApart()
         {
             // T-sim v1.2 R140000_R2_family_high, scan 18: a proteoform family at 8,748.7 Da with an oxidised form 16.0 Da

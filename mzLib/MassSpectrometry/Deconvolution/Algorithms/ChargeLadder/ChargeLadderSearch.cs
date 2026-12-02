@@ -939,6 +939,14 @@ namespace MassSpectrometry
         internal const double SuperposedExcess = 3;
 
         /// <summary>
+        /// The excess each interior isotope of the phase must show on its own, on at least three quarters of at least three
+        /// such isotopes (CSD engine v23). A real monomer beside its dimer reads 6-24x on every one (T-sim v1.2
+        /// R140000_R1_trap_high); a jagged lone envelope reached 3.1x in sum from two isotopes, its others reading 0.2-1.2x
+        /// (R140000_R2_single_high scan 3, where v21 reported a third of 8,073 Da).
+        /// </summary>
+        internal const double SuperposedMemberExcess = 2;
+
+        /// <summary>
         /// A charge-Z cluster that is two species (CSD engine v21): one at Z, and one at Z/f (f = 2 or 3) whose isotopes
         /// are every f-th isotope of the cluster. A monomer at z k beside its dimer at 2k is the case: M's isotopes at z k
         /// lie on every other isotope of 2M's, summed into one centroid, and the walk at 2k takes them all, so M had no
@@ -960,16 +968,20 @@ namespace MassSpectrometry
                 for (int phase = 0; phase < f; phase++)
                 {
                     double observed = 0, predicted = 0;
-                    int interior = 0;
+                    int interior = 0, consistent = 0;
                     foreach (var (s, j) in byStep)
                     {
                         if (Mod(s - phase, f) != 0) continue;
                         if (!byStep.TryGetValue(s - 1, out int a) || !byStep.TryGetValue(s + 1, out int b)) continue;
                         interior++;
+                        double expected = Math.Sqrt(intensity[a] * intensity[b]);
+                        if (intensity[j] >= SuperposedMemberExcess * expected) consistent++;
                         observed += intensity[j];
-                        predicted += Math.Sqrt(intensity[a] * intensity[b]);
+                        predicted += expected;
                     }
-                    if (interior < 2 || !(predicted > 0)) continue;
+                    // v23: a second species shows on most of its isotopes; one or two isotopes of a jagged envelope do not
+                    // make one.
+                    if (interior < 3 || 4 * consistent < 3 * interior || !(predicted > 0)) continue;
                     double ratio = observed / predicted;
                     if (ratio >= SuperposedExcess && (pick == null || ratio > pick.Value.Ratio)) pick = (f, phase, ratio);
                 }
