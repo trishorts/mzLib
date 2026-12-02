@@ -414,6 +414,18 @@ namespace Test.Deconvolution
             Assert.That(found.Where(h => h.AverageMass < 40_000), Is.Empty, "no fractions: " + list);
         }
 
+        [TestCase(56_781, 67, 5)]
+        [TestCase(37_137, 40, 3)]
+        [TestCase(8_750, 8, 3)]
+        public void AbstainingChargesAreBridgedOnlyAcrossALadderCoincidence(double mass, int z, int maxBridge)
+        {
+            // Two ladders M1 and M2 ≈ M1·(z0+1)/z0 stay within one envelope half-width H (3σ of the averagine spread) of each
+            // other for |z − z0| ≤ H·z0²/M1, so a coincidence claims at most 1 + 2⌈H·z²/M⌉ consecutive charges. v18 bridged any
+            // abstaining stretch, and on T-sim R140000_R3b_trap_pierce scan 12 the dimer's third (37,137 Da) joined leftovers at
+            // z13–33 to its z51–67 across 17 charges the dimer had claimed (lnP0 −10.9 → −19.9, reported). CSD engine v19.
+            Assert.That(ChargeLadderSearch.MaxBridgedCharges(mass, z), Is.EqualTo(maxBridge));
+        }
+
         [TestCase(8_750, 5, true)]
         [TestCase(8_750, -6, true)]
         [TestCase(8_750, 16, false)]

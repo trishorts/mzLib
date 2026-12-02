@@ -161,6 +161,14 @@ namespace MassSpectrometry
         /// <summary>Half the width of a species' own isotope envelope: 3σ of the averagine mass spread, σ ≈ 0.0232·√M Da.</summary>
         internal static double OwnEnvelopeHalfWidth(double mass) => 3 * 0.0232 * Math.Sqrt(mass);
 
+        /// <summary>
+        /// The most consecutive charges another species' ladder can claim from this one's by coincidence near charge z: two
+        /// ladders M and M' ≈ M·(z0+1)/z0 stay within an envelope half-width H of each other for |z − z0| ≤ H·z0²/M, so
+        /// 1 + 2⌈H·z²/M⌉ (CSD engine v19).
+        /// </summary>
+        internal static int MaxBridgedCharges(double mass, int z) =>
+            1 + 2 * (int)Math.Ceiling(OwnEnvelopeHalfWidth(mass) * z * z / mass);
+
         /// <summary>Whether a mass lies inside an accepted species' own isotope envelope (CSD engine v17).</summary>
         internal static bool WithinOwnEnvelope(double mass, double accepted) => Math.Abs(mass - accepted) <= OwnEnvelopeHalfWidth(accepted);
 
@@ -601,6 +609,8 @@ namespace MassSpectrometry
         /// contiguous; matches scattered over the whole charge range are coincidences. A window holding a claimed peak and
         /// no unclaimed match abstains (v12) and is not missing: another species explains it, so it neither supports nor
         /// breaks the run (v18; two species whose ladders coincide over a few charges otherwise cut the weaker one in two).
+        /// Only as many consecutive abstaining charges as such a coincidence can span are bridged
+        /// (<see cref="MaxBridgedCharges"/>, v19): a longer stretch is a fraction lying along an accepted species.
         /// </summary>
         private List<(int Charge, int PeakIndex)> Match(double mass, double[] mz, double[] intensity, int[] featureCharge, bool[]? claimed,
             HashSet<int>? touched)
@@ -629,11 +639,13 @@ namespace MassSpectrometry
             double bestSum = 0, sum = 0;
             for (int k = 0; k < all.Count; k++)
             {
-                int missing = 0;
+                int missing = 0, bridged = 0;
                 if (k > 0)
                     for (int z = all[k - 1].Charge + 1; z < all[k].Charge; z++)
-                        if (!abstaining.Contains(z)) missing++;
-                if (missing > 1) { run = new(); sum = 0; }
+                        if (abstaining.Contains(z)) bridged++;
+                        else missing++;
+                bool tooLong = k > 0 && bridged > MaxBridgedCharges(mass, (all[k - 1].Charge + all[k].Charge) / 2);
+                if (missing > 1 || tooLong) { run = new(); sum = 0; }
                 run.Add(all[k]);
                 sum += intensity[all[k].PeakIndex];
                 if (sum > bestSum) { bestSum = sum; bestRun = new List<(int, int)>(run); }
