@@ -661,6 +661,54 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ADecoyDoesNotTakeTheOddChargesOfARealDimer()
+        {
+            // M beside its exact dimer 2M (T-sim trap scenarios). M claims its charge states, which are 2M's even charges,
+            // so they abstain for 2M; 2M is left its odd charges. The decoy at M reads exactly those, 2M/(2k+1) = M/(k+1/2),
+            // and before this rule won about half the time, hiding the real 2M and posing as a strong decoy no false target
+            // mirrors. A decoy whose target at twice its mass explains its peaks at least half as well yields to that target.
+            // T-sim's proportions (R17500_R3a_trap_high, where the decoy at M, score 1.14e7, displaced the real 2M, 1.07e7):
+            // mu_z = 0.000929 M, sigma_z = 0.268 mu_z; 2M has half M's abundance spread over twice the charges, so its peaks
+            // are a quarter of M's height. (A first version used 2M at half M's height and did not reproduce the failure.)
+            const double m = 31_220.705;
+            double muM = 0.000929 * m, mu2M = 2 * muM;
+            var peaks = Series(m, muM, 0.268 * muM, 1e6, 6, 52).Concat(Series(2 * m, mu2M, 0.268 * mu2M, 2.5e5, 12, 104))
+                .Where(p => p.Item1 >= 500 && p.Item1 <= 3000)
+                .GroupBy(p => Math.Round(p.Item1, 6)).Select(g => (g.Key, g.Sum(p => p.Item2)));
+            var (mz, y) = Spectrum(peaks);
+            var options = Options() with { MaxCharge = 150 };
+
+            var found = new ChargeLadderSearch(options).Find(mz, y, withDecoys: true);
+            string list = string.Join(", ", found.Select(h => $"{h.AverageMass:F1}{(h.IsDecoy ? " decoy" : "")}"));
+
+            Assert.That(found.Any(h => !h.IsDecoy && Math.Abs(h.AverageMass - m) < 2), Is.True, list);
+            Assert.That(found.Any(h => !h.IsDecoy && Math.Abs(h.AverageMass - 2 * m) < 4), Is.True, list);
+            Assert.That(found.Any(h => h.IsDecoy && Math.Abs(h.AverageMass - m) < 20), Is.False, list);
+        }
+
+        [Test]
+        public void TheDimerRuleLeavesChanceDecoysAlone()
+        {
+            // In random peaks the target at twice a chance decoy's mass predicts its even charges into empty windows, so it
+            // scores near zero and the rule never fires: as many chance decoys as before.
+            var search = new ChargeLadderSearch(Options() with { MaxNullProbability = 1e-2 });
+            int targets = 0, decoys = 0;
+            for (int seed = 0; seed < 60; seed++)
+            {
+                var rng = new Random(1000 + seed);
+                var (mz, y) = Spectrum(Enumerable.Range(0, 600).Select(_ => (500 + 2500 * rng.NextDouble(), 1e4 * Math.Exp(rng.NextDouble() * 2))));
+                foreach (var h in search.Find(mz, y, withDecoys: true))
+                    if (h.IsDecoy) decoys++; else targets++;
+            }
+
+            // Before the rule: 1,230 targets and 1,260 decoys. A first version of the rule, without the abstaining
+            // condition, moved them to 1,310 and 1,143. With it, 2 of 1,260 chance decoys yield (1,231 and 1,258); this
+            // test first asserted exact equality, which was stricter than the property, symmetry under chance.
+            Assert.That(Math.Abs(decoys - 1260), Is.LessThanOrEqualTo(13), $"targets {targets}, decoys {decoys}: at most 1% of chance decoys yield");
+            Assert.That(Math.Abs(targets - 1230), Is.LessThanOrEqualTo(13), $"targets {targets}, decoys {decoys}");
+        }
+
+        [Test]
         public void ChanceSeriesInRandomPeaksAreAsOftenDecoysAsTargets()
         {
             // With no species present every accepted series is chance, so a fair decoy lattice wins as often as the target

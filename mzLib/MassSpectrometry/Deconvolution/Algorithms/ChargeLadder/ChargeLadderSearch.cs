@@ -139,6 +139,7 @@ namespace MassSpectrometry
                     if (best == null || h.Score > best.Score) best = h;
                 }
                 if (best == null) break;
+                best = PreferDimerTarget(best, mz, residual, intensity, fz, claimed, accepted, maxLog);
                 accepted.Add(best);
                 var changed = Subtract(best, mz, intensity, residual, fz, claimed);
                 for (int c = 0; c < candidates.Count; c++)
@@ -187,6 +188,44 @@ namespace MassSpectrometry
             if (withDecoys) all.AddRange(Candidates(mz, intensity, featureCharge, true).Select(m => new Candidate(m, true)));
             return all;
         }
+
+        /// <summary>
+        /// A decoy that wins a round yields to the target at twice its mass when that target explains its peaks at least
+        /// <see cref="DimerYieldFraction"/> as well. Every decoy at X reads exactly the odd charges of a target at 2X, since
+        /// 2X/(2k+1) = X/(k + ½).
+        /// <list type="bullet">
+        /// <item>When nothing real sits at 2X (chance), that target predicts its even charges into empty windows and the
+        /// smooth score charges it for them, so it scores near zero and the decoy stands.</item>
+        /// <item>When a real dimer sits at 2X beside its monomer, the monomer has claimed the even charges. They abstain,
+        /// so the target scores about as well as the decoy, which otherwise won about half the time, hid the real 2M and
+        /// stood as a strong decoy no false target mirrors (T-sim trap scenarios; CSD A5).</item>
+        /// </list>
+        /// </summary>
+        private LadderHypothesis PreferDimerTarget(LadderHypothesis best, double[] mz, double[] residual, double[] intensity,
+            int[] featureCharge, bool[] claimed, List<LadderHypothesis> accepted, double maxLog)
+        {
+            if (!best.IsDecoy || 2 * best.AverageMass > _options.SearchMaxMass) return best;
+            var dimer = Refine(2 * best.AverageMass, mz, residual, intensity, featureCharge, claimed, null, false);
+            if (dimer == null || dimer.LogNullProbability > maxLog || !(dimer.Score > 0)) return best;
+            if (dimer.Score < DimerYieldFraction * best.Score || AlreadyAccepted(accepted, dimer)) return best;
+            // The dimer's signature: its other charges are taken by an accepted species (they abstain), at least half as
+            // many as it matched. Stray peaks in those windows are not enough; in random spectra they made the rule fire
+            // on chance decoys (1,310 target and 1,143 decoy chance series against 1,230 and 1,260 without it).
+            var matched = dimer.Matches.Select(m => m.Charge).ToHashSet();
+            int abstaining = 0;
+            for (int z = dimer.MinCharge; z <= dimer.MaxCharge; z++)
+            {
+                if (matched.Contains(z)) continue;
+                double target = dimer.AverageMass / z + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
+                for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
+                    if (claimed[i]) { abstaining++; break; }
+            }
+            return 2 * abstaining >= dimer.Matches.Count ? dimer : best;
+        }
+
+        /// <summary>The share of a winning decoy's score the target at twice its mass needs to take its place: about 1 for a
+        /// real dimer whose even charges abstain, about 0 for chance, so the midpoint.</summary>
+        internal const double DimerYieldFraction = 0.5;
 
         /// <summary>An accepted series on the same lattice within the relative tolerance: the same species again.</summary>
         private bool AlreadyAccepted(List<LadderHypothesis> accepted, LadderHypothesis h) =>
@@ -240,6 +279,7 @@ namespace MassSpectrometry
                     if (best == null || h.Score > best.Score) best = h;
                 }
                 if (best == null) break;
+                best = PreferDimerTarget(best, mz, residual, intensity, fz, claimed, accepted, maxLog);
                 accepted.Add(best);
                 trace?.Add((best, contenders!.OrderByDescending(c => c.Score).Take(6).ToList()));
                 Subtract(best, mz, intensity, residual, fz, claimed);
