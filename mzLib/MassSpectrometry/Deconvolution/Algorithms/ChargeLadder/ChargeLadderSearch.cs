@@ -304,11 +304,30 @@ namespace MassSpectrometry
 
         private static (double A, double B, double C)? SmoothCoefficients(Dictionary<int, double> own)
         {
-            if (own.Count < 3) return null;
-            // Normal equations for ln y = a + b u + c u², weighted by y, in centred and scaled charge u = (z − z̄)/s, solved
-            // by Cramer's rule, then mapped back to z. v8: the curvature's cofactor was wrong before (s3·t0 for s2·t1), and
-            // raw z (z⁴ ~ 10⁸) was poorly conditioned.
             var points = own.Where(p => p.Value > 0).Select(p => (Z: (double)p.Key, Y: p.Value)).ToList();
+            // v10: a co-eluting species adds to a charge state, never subtracts, so contamination sits above the curve. Refit
+            // without the charge states more than twice above it until the set no longer changes (at most five passes);
+            // adjacent contaminated pairs, which the neighbour cap cannot clip, no longer bend the fit.
+            for (int pass = 0; pass < 5; pass++)
+            {
+                var fit = WeightedQuadratic(points);
+                if (fit == null) return null;
+                var (a, b, c) = fit.Value;
+                var kept = points.Where(p => Math.Log(p.Y) - (a + b * p.Z + c * p.Z * p.Z) <= Math.Log(2)).ToList();
+                if (kept.Count == points.Count || kept.Count < 3) return c < 0 ? fit : null;
+                points = kept;
+            }
+            var last = WeightedQuadratic(points);
+            return last is { C: < 0 } ? last : null;
+        }
+
+        /// <summary>
+        /// Weighted least squares of ln y on (1, z, z²), weights y, whatever the curvature's sign; null when singular.
+        /// Normal equations in centred and scaled charge u = (z − z̄)/s, solved by Cramer's rule, then mapped back to z.
+        /// v8: the curvature's cofactor was wrong before (s3·t0 for s2·t1), and raw z (z⁴ ~ 10⁸) was poorly conditioned.
+        /// </summary>
+        private static (double A, double B, double C)? WeightedQuadratic(List<(double Z, double Y)> points)
+        {
             if (points.Count < 3) return null;
             double wSum = points.Sum(p => p.Y);
             double zc = points.Sum(p => p.Y * p.Z) / wSum;
@@ -325,7 +344,6 @@ namespace MassSpectrometry
             double a = (t0 * (s2 * s4 - s3 * s3) - s1 * (t1 * s4 - s3 * t2) + s2 * (t1 * s3 - s2 * t2)) / det;
             double b = (s0 * (t1 * s4 - t2 * s3) - t0 * (s1 * s4 - s3 * s2) + s2 * (s1 * t2 - t1 * s2)) / det;
             double c = (s0 * (s2 * t2 - s3 * t1) - s1 * (s1 * t2 - s2 * t1) + t0 * (s1 * s3 - s2 * s2)) / det;
-            if (!(c < 0)) return null;
             // ln y = a + b (z − zc)/s + c (z − zc)²/s² = A + B z + C z²
             double cz = c / (scale * scale), bz = b / scale;
             return (a - bz * zc + cz * zc * zc, bz - 2 * cz * zc, cz);

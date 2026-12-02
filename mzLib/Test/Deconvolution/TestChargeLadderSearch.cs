@@ -321,6 +321,29 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ASeriesWithContaminatedChargeStatesKeepsItsShapeAndOutranksItsHarmonic()
+        {
+            // T-sim R17500_R3b_single_high scan 8, after the strongest species was subtracted: a 64,441.5 Da series (smooth,
+            // peak ~z55) with charge states contaminated by another species' leftovers, two of them in adjacent pairs
+            // (z30–31, z39–40) that the neighbour cap cannot clip. The intensity-weighted fit followed the contaminants, came
+            // out broad (predicting 1.3e5 at z22 against 1.9e3 observed), the score went negative, and M/3 (21,481 Da) was
+            // reported first. CSD engine v10: the fit is refitted without charge states more than twice above it.
+            var contamination = new Dictionary<int, double> { [27] = 9e4, [30] = 4.5e5, [31] = 2.2e5, [36] = 2e5, [39] = 2.2e5, [40] = 1.2e5,
+                [43] = 1.6e5, [54] = 2.1e5, [58] = 2.9e5, [81] = 4.3e5, [103] = 1.3e5, [105] = 3.8e5, [120] = 2.4e5 };
+            var series = Series(64_441.5, 55, 14, 5.3e4, 22, 129)
+                .Select((p, q) => (p.Mz, p.Intensity + contamination.GetValueOrDefault(22 + q)));
+            var (mz, y) = Spectrum(series);
+            var options = Options() with { MaxCharge = 150 };
+            var search = new ChargeLadderSearch(options);
+
+            var found = search.Find(mz, y);
+
+            Assert.That(found.Select(h => h.AverageMass), Has.One.EqualTo(64_441.5).Within(2.0),
+                search.Explain(64_441.5, mz, y).Split('\n')[0] + " | " + string.Join(", ", found.Select(h => $"{h.AverageMass:F1} z{h.MinCharge}-{h.MaxCharge}")));
+            Assert.That(found, Has.Count.EqualTo(1), string.Join(", ", found.Select(h => $"{h.AverageMass:F1} z{h.MinCharge}-{h.MaxCharge} n{h.Matches.Count}")));
+        }
+
+        [Test]
         public void ASeriesFarAboveWeakNeighboursIsNotChance()
         {
             // As IGF-I (9.1 kDa) in a Pierce standard run (MSV000084001 FD2, scan 546): each charge state stands 10–60 times
