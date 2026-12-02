@@ -35,18 +35,27 @@ public static class ProfileCentroider
     private const double MinimumContributionWeight = 1e-18;   // as ForwardModel
     private const double RelativePickFloor = 1e-12;           // maxima below this fraction of the scan's maximum are numerical tails
 
+    /// <param name="coalescence">Optional: render isotopically unresolved charge states as one peak at the envelope
+    /// mean, with a width scale from data (<see cref="ChargeStateCoalescence"/>). Labels use the same rendering.</param>
     public static PickedSimulation SimulatePicked(IReadOnlyList<ProteoformModel> proteoforms, int minCharge, int maxCharge,
-        IPeakWidthModel widthModel, double[] scanTimes, int pointsPerSigma = 5)
+        IPeakWidthModel widthModel, double[] scanTimes, int pointsPerSigma = 5, ChargeStateCoalescence? coalescence = null)
     {
         ArgumentNullException.ThrowIfNull(proteoforms);
         ArgumentNullException.ThrowIfNull(widthModel);
         if (pointsPerSigma < 3)
             throw new ArgumentOutOfRangeException(nameof(pointsPerSigma), "At least 3 profile points per sigma are needed to place an apex.");
 
-        var profile = new GridRasterizer().Rasterize(proteoforms, minCharge, maxCharge, widthModel, scanTimes, pointsPerSigma);
+        var profile = new GridRasterizer().Rasterize(proteoforms, minCharge, maxCharge, widthModel, scanTimes, pointsPerSigma,
+            coalescence: coalescence);
         double[] mz = profile.MzGrid;
         var window = new MzRange(mz[0], mz[^1]);
         var kernels = proteoforms.Select(p => new IsotopeEnvelopeKernel(p.MonoisotopicMass)).ToArray();
+        var coalesced = proteoforms.Select((p, i) => Enumerable.Range(minCharge, maxCharge - minCharge + 1)
+                .Select(z => coalescence != null && coalescence.Applies(kernels[i], z, widthModel)
+                    ? coalescence.Peak(kernels[i], z, widthModel)
+                    : ((double Mu, double Sigma)?)null)
+                .ToArray())
+            .ToArray();
 
         var scans = new MsDataScan[scanTimes.Length];
         var labels = new List<LabeledPeak>();
@@ -56,7 +65,7 @@ public static class ProfileCentroider
             int scanNumber = s + 1;
             for (int i = 0; i < pickedMz.Length; i++)
                 labels.Add(new LabeledPeak(scanNumber, pickedMz[i], pickedIntensity[i],
-                    Contributors(proteoforms, kernels, minCharge, maxCharge, widthModel, scanTimes[s], pickedMz[i], minShare: 0.001)));
+                    Contributors(proteoforms, kernels, coalesced, minCharge, maxCharge, widthModel, scanTimes[s], pickedMz[i], minShare: 0.001)));
 
             scans[s] = new MsDataScan(
                 massSpectrum: new MzSpectrum(pickedMz, pickedIntensity, false),
@@ -123,7 +132,8 @@ public static class ProfileCentroider
 
     /// <summary>The (proteoform, charge) terms of the model at one m/z and time, as shares of their sum.</summary>
     private static List<PeakContributor> Contributors(IReadOnlyList<ProteoformModel> proteoforms, IsotopeEnvelopeKernel[] kernels,
-        int minCharge, int maxCharge, IPeakWidthModel widthModel, double time, double mz, double minShare)
+        (double Mu, double Sigma)?[][] coalesced, int minCharge, int maxCharge, IPeakWidthModel widthModel, double time, double mz,
+        double minShare)
     {
         var terms = new List<(int p, int z, double v)>();
         for (int p = 0; p < proteoforms.Count; p++)
@@ -135,7 +145,9 @@ public static class ProfileCentroider
             {
                 double weight = scaled * proteoforms[p].ChargeDistribution.Evaluate(z);
                 if (weight <= MinimumContributionWeight) continue;
-                double v = weight * kernels[p].Evaluate(mz, z, widthModel);
+                double v = weight * (coalesced[p][z - minCharge] is { } c
+                    ? ChargeStateCoalescence.Evaluate(mz, c.Mu, c.Sigma)
+                    : kernels[p].Evaluate(mz, z, widthModel));
                 if (v > 0) terms.Add((p, z, v));
             }
         }

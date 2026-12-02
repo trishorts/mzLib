@@ -114,10 +114,13 @@ public sealed class Simulator
         bool writeGroundTruthSidecar = true,
         NoiseModel? noise = null,
         SimulationRendering rendering = SimulationRendering.ExactCentroids,
-        int pointsPerSigma = 5)
+        int pointsPerSigma = 5,
+        ChargeStateCoalescence? coalescence = null)
     {
         if (string.IsNullOrWhiteSpace(outputPath))
             throw new ArgumentException("An output path is required.", nameof(outputPath));
+        if (coalescence != null && rendering != SimulationRendering.ProfileCentroided)
+            throw new ArgumentException("Charge-state coalescence changes peak shapes, so it needs ProfileCentroided rendering.", nameof(coalescence));
 
         // Centroids either exactly at each isotopologue or picked from a rendered profile (where isotopologues
         // closer than the peak width merge). The picked path labels its peaks as it picks them.
@@ -126,7 +129,7 @@ public sealed class Simulator
         IReadOnlyList<LabeledPeak>? noisyLabels = null;
         if (rendering == SimulationRendering.ProfileCentroided)
         {
-            var picked = ProfileCentroider.SimulatePicked(proteoforms, minCharge, maxCharge, widthModel, scanTimes, pointsPerSigma);
+            var picked = ProfileCentroider.SimulatePicked(proteoforms, minCharge, maxCharge, widthModel, scanTimes, pointsPerSigma, coalescence);
             preReduction = picked.Scans;
             grid = picked.Profile;
             noisyLabels = picked.Labels;
