@@ -186,6 +186,51 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TheSimulatedResolvedTrapScanGivesTheMonomerBesideItsDimer()
+        {
+            // T-sim v1.2 R140000_R1_trap_high, scan 15: M 3,441.88 Da (z 1–4) beside its true double 2M (half the signal).
+            // Isotopes are resolved, and every charge state of M lies on an even charge state of 2M: M's isotopes at z k
+            // are every other isotope of 2M's at z 2k, summed into one centroid. Until v21 the z-2k walk took them all into
+            // one z-2k cluster, M had no charge state of its own, and a ladder of 2M's unclaimed heavy isotopes stood as a
+            // false species at M + 5.4 Da (CSD results/a5_fdr, v20 at 140k).
+            string path = System.IO.Path.Combine(TestContext.CurrentContext.TestDirectory, "Deconvolution", "TestData",
+                "TSim_R140000_R1_trap_high_scan15.tsv");
+            var rows = System.IO.File.ReadLines(path).Where(l => l.Length > 0 && l[0] != '#' && !l.StartsWith("mz"))
+                .Select(l => l.Split('\t')).Select(f => (double.Parse(f[0], System.Globalization.CultureInfo.InvariantCulture),
+                    double.Parse(f[1], System.Globalization.CultureInfo.InvariantCulture))).ToList();
+            var (mz, y) = Spectrum(rows);
+            var v0 = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+
+            var masses = new ChargeLadderSearch(v0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 3_441.88) < 1), Is.True, "M lost: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 6_883.86) < 2), Is.True, "2M lost: " + all);
+            Assert.That(masses.Any(x => x > 3_444 && x < 3_450), Is.False, "the heavy-isotope ladder at M + 5 Da: " + all);
+        }
+
+        [Test]
+        public void AResolvedMonomerOnEveryOtherIsotopeOfItsDimerIsFound()
+        {
+            // The same situation, synthetic: M 3,441.88 Da at z 1–4 and 2M at z 2–8 at a sixth of M's height per isotope
+            // (half the abundance, spread over twice the charges and wider envelopes). Coincident peaks are summed.
+            const double m = 3_441.88;
+            double sm = 0.0232 * Math.Sqrt(m), s2m = 0.0232 * Math.Sqrt(2 * m);
+            var peaks = Enumerable.Range(1, 4).SelectMany(z => Resolved(m, z, 1e9 * Math.Exp(-0.5 * Math.Pow((z - 2.8) / 0.75, 2)), sm))
+                .Concat(Enumerable.Range(2, 7).SelectMany(z => Resolved(2 * m, z, 1.7e8 * Math.Exp(-0.5 * Math.Pow((z - 5.6) / 1.5, 2)), s2m)))
+                .GroupBy(p => Math.Round(p.Mz, 6)).Select(g => (g.Key, g.Sum(p => p.Intensity)));
+            var (mz, y) = Spectrum(peaks);
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            string all = string.Join(", ", found.Select(h => $"{h.AverageMass:F2} z{h.MinCharge}-{h.MaxCharge}"));
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - m) < 1), Is.EqualTo(1), "M: " + all);
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - 2 * m) < 2), Is.EqualTo(1), "2M: " + all);
+            Assert.That(found, Has.Count.EqualTo(2), "nothing else: " + all);
+        }
+
+        [Test]
         public void SplitChargeStatesStillGiveOneSpecies()
         {
             // Real unresolved charge states often centroid into a main peak and a shoulder 0.2 Th higher.

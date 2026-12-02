@@ -792,7 +792,7 @@ namespace MassSpectrometry
             {
                 if (assigned[i] || !(intensity[i] > 0)) continue;
                 double configuredTol = _options.IsotopeTolerancePpm * 1e-6 * mz[i];
-                List<int>? best = null;
+                List<int>? best = null, bestSteps = null;
                 int bestZ = 0;
                 double bestDeviation = double.PositiveInfinity;
                 for (int z = _options.MaxCharge; z >= _options.MinCharge; z--)
@@ -827,6 +827,7 @@ namespace MassSpectrometry
                     double clusterMz = members.Sum(j => intensity[j] * mz[j]) / members.Sum(j => intensity[j]);
                     if (members.Count < Math.Ceiling(0.5 * ExpectedIsotopes(z * (clusterMz - Constants.ProtonMass)))) continue;
                     best = members;
+                    bestSteps = steps;
                     bestZ = z;
                     bestDeviation = deviation;
                 }
@@ -839,12 +840,110 @@ namespace MassSpectrometry
                 // tolerances) is at the edge of resolution, where peaks pull together and the spacing reads short; it is
                 // merged into one feature, but its charge is left to the ladder.
                 int featureZ = spacing / bestZ >= 3 * configuredTol ? bestZ : 0;
-                features.Add((best.Sum(j => intensity[j] * mz[j]) / w, w, featureZ));
+                // v21: a charge-certain cluster may be two species, one at its charge and one at a fraction of it.
+                var superposed = featureZ > 0 ? Superposed(best, bestSteps!, bestZ, mz, intensity) : null;
+                if (superposed is { } two)
+                {
+                    // The species at Z/f goes on past the cluster where the walk at Z stopped at a gap in its own isotopes:
+                    // left behind, its last isotopes formed a ladder of their own about 5 Da heavy (T-sim v1.2, 140k).
+                    var lowMembers = new List<int>(best);
+                    var lowShare = new List<double>(two.Low);
+                    double lowStep = spacing / two.LowZ, lowTol = Math.Min(configuredTol, lowStep / 3);
+                    foreach (int dir in new[] { 1, -1 })
+                    {
+                        double edge = Enumerable.Range(0, best.Count).Where(q => two.Low[q] > 0).Max(q => dir * mz[best[q]]) * dir;
+                        for (int k = 1; ; k++)
+                        {
+                            double target = edge + dir * k * lowStep;
+                            int lo = LowerBound(mz, target - lowTol), pick = -1;
+                            for (int j = lo; j < n && mz[j] <= target + lowTol; j++)
+                                if (!assigned[j] && intensity[j] > 0 && (pick < 0 || intensity[j] > intensity[pick])) pick = j;
+                            if (pick < 0) break;
+                            assigned[pick] = true;
+                            lowMembers.Add(pick);
+                            lowShare.Add(intensity[pick]);
+                        }
+                    }
+                    features.Add(Feature(lowMembers, lowShare.ToArray(), mz, two.LowZ));
+                    features.Add(Feature(best, two.High, mz, bestZ));
+                }
+                else features.Add((best.Sum(j => intensity[j] * mz[j]) / w, w, featureZ));
             }
             for (int i = 0; i < n; i++)
                 if (!assigned[i] && intensity[i] > 0) features.Add((mz[i], intensity[i], 0));
             features.Sort((a, b) => a.Mz.CompareTo(b.Mz));
             return (features.Select(f => f.Mz).ToArray(), features.Select(f => f.Y).ToArray(), features.Select(f => f.Z).ToArray());
+        }
+
+        /// <summary>One feature from a cluster's members, each carrying the given share of its intensity.</summary>
+        private static (double Mz, double Y, int Z) Feature(List<int> members, double[] share, double[] mz, int z)
+        {
+            double w = share.Sum();
+            return (members.Select((j, q) => share[q] * mz[j]).Sum() / w, w, z);
+        }
+
+        /// <summary>
+        /// The ratio of observed to predicted intensity at which every f-th isotope of a charge-Z cluster is taken for a
+        /// second species at Z/f: at 3, at least two thirds of those isotopes' intensity is not the charge-Z species'. A
+        /// lone envelope reads about 1.15 at its apex phase (a Gaussian envelope of σ ≈ 2 isotopes), up to 1.5 for the
+        /// narrowest envelopes the engine reports.
+        /// </summary>
+        internal const double SuperposedExcess = 3;
+
+        /// <summary>
+        /// A charge-Z cluster that is two species (CSD engine v21): one at Z, and one at Z/f (f = 2 or 3) whose isotopes
+        /// are every f-th isotope of the cluster. A monomer at z k beside its dimer at 2k is the case: M's isotopes at z k
+        /// lie on every other isotope of 2M's, summed into one centroid, and the walk at 2k takes them all, so M had no
+        /// charge state of its own (T-sim v1.2 trap scenarios at R ≥ 35k). The charge-Z species' envelope is smooth, so
+        /// at each of those isotopes it is about the geometric mean of the two neighbouring isotopes. When the isotopes of
+        /// one phase (interior ones, with both neighbours in the cluster) carry at least <see cref="SuperposedExcess"/>
+        /// times that in sum, the excess is the species at Z/f. Returns each member's intensity for the species at Z/f
+        /// and at Z, or null when the cluster is one species or the species at Z/f is too short to be a cluster itself.
+        /// </summary>
+        private (int LowZ, double[] Low, double[] High)? Superposed(List<int> members, List<int> steps, int z, double[] mz, double[] intensity)
+        {
+            var byStep = new Dictionary<int, int>();
+            for (int q = 0; q < members.Count; q++) byStep[steps[q]] = members[q];
+            static int Mod(int a, int f) => ((a % f) + f) % f;
+            (int F, int Phase, double Ratio)? pick = null;
+            foreach (int f in new[] { 2, 3 })
+            {
+                if (z % f != 0 || z / f < _options.MinCharge) continue;
+                for (int phase = 0; phase < f; phase++)
+                {
+                    double observed = 0, predicted = 0;
+                    int interior = 0;
+                    foreach (var (s, j) in byStep)
+                    {
+                        if (Mod(s - phase, f) != 0) continue;
+                        if (!byStep.TryGetValue(s - 1, out int a) || !byStep.TryGetValue(s + 1, out int b)) continue;
+                        interior++;
+                        observed += intensity[j];
+                        predicted += Math.Sqrt(intensity[a] * intensity[b]);
+                    }
+                    if (interior < 2 || !(predicted > 0)) continue;
+                    double ratio = observed / predicted;
+                    if (ratio >= SuperposedExcess && (pick == null || ratio > pick.Value.Ratio)) pick = (f, phase, ratio);
+                }
+            }
+            if (pick is not { } chosen) return null;
+            var low = new double[members.Count];
+            var high = new double[members.Count];
+            for (int q = 0; q < members.Count; q++)
+            {
+                int s = steps[q];
+                double y = intensity[members[q]];
+                if (Mod(s - chosen.Phase, chosen.F) != 0) { high[q] = y; continue; }
+                bool hasA = byStep.TryGetValue(s - 1, out int a), hasB = byStep.TryGetValue(s + 1, out int b);
+                double share = hasA && hasB ? Math.Sqrt(intensity[a] * intensity[b]) : hasA ? intensity[a] : hasB ? intensity[b] : 0;
+                high[q] = Math.Min(share, y);
+                low[q] = y - high[q];
+            }
+            int lowZ = z / chosen.F, lowCount = low.Count(v => v > 0);
+            double lowMz = members.Select((j, q) => low[q] * mz[j]).Sum() / low.Sum();
+            if (lowCount < _options.MinClusterIsotopes || lowCount < Math.Ceiling(0.5 * ExpectedIsotopes(lowZ * (lowMz - Constants.ProtonMass))))
+                return null;
+            return (lowZ, low, high);
         }
 
         /// <summary>

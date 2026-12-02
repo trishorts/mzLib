@@ -81,6 +81,9 @@
     <None Update="Deconvolution\TestData\TSim_R17500_R3a_trap_high_scan16.tsv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Update="Deconvolution\TestData\TSim_R140000_R1_trap_high_scan15.tsv">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Update="DatabaseTests\nucleotideVariantsAsModifications.xml">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>
