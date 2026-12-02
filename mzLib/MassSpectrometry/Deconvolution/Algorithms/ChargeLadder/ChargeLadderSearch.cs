@@ -14,9 +14,16 @@ namespace MassSpectrometry
     /// unlikely by chance given the peak density around its charge states (binomial tail).</param>
     /// <param name="LocalDensityHalfWindow">The null's peak density at a predicted m/z is (peaks within ± this many Th + 1)
     /// over twice it, so crowded regions (the high charge states of many species) are harder to pass. CSD engine v2.</param>
+    /// <param name="SearchMassFactor">Species are searched up to MaxMass × this, accepted and subtracted like any other, but
+    /// only those within [MinMass, MaxMass] are returned. A species above the reported range then claims its own peaks
+    /// instead of leaving every third or fifth charge state to read as a complete series at 2M/3 or 2M/5. CSD engine v15.</param>
     internal sealed record ChargeLadderOptions(int MinCharge, int MaxCharge, double MinMass, double MaxMass,
         double RelativeTolerance, int MinCharges, double MaxNullProbability = 1e-6, double LocalDensityHalfWindow = 10,
-        double IsotopeTolerancePpm = 10, int MinClusterIsotopes = 3);
+        double IsotopeTolerancePpm = 10, int MinClusterIsotopes = 3, double SearchMassFactor = 2)
+    {
+        /// <summary>The largest mass searched (MaxMass × SearchMassFactor).</summary>
+        public double SearchMaxMass => MaxMass * SearchMassFactor;
+    }
 
     /// <summary>One species found as a charge series: its average mass, charge range and the peaks it explains.</summary>
     /// <param name="LogNullProbability">Natural log of the chance of so many hits in its charge range from peaks placed at
@@ -68,6 +75,8 @@ namespace MassSpectrometry
                 throw new ArgumentException("Mass range must satisfy 0 < MinMass < MaxMass.", nameof(options));
             if (!(options.RelativeTolerance > 0))
                 throw new ArgumentException("The relative tolerance must be positive.", nameof(options));
+            if (!(options.SearchMassFactor >= 1))
+                throw new ArgumentException("SearchMassFactor must be at least 1.", nameof(options));
             _options = options;
         }
 
@@ -117,8 +126,12 @@ namespace MassSpectrometry
                 for (int c = 0; c < candidates.Count; c++)
                     if (!dirty[c] && touched[c] != null && touched[c].Overlaps(changed)) dirty[c] = true;
             }
-            return accepted;
+            return Reported(accepted);
         }
+
+        /// <summary>The accepted species within the reported mass range (v15: the search reaches beyond it).</summary>
+        private List<LadderHypothesis> Reported(List<LadderHypothesis> accepted) =>
+            accepted.Where(h => h.AverageMass <= _options.MaxMass).ToList();
 
         private const int MaxSpecies = 500;
 
@@ -154,7 +167,7 @@ namespace MassSpectrometry
                 trace?.Add((best, contenders!.OrderByDescending(c => c.Score).Take(6).ToList()));
                 Subtract(best, mz, intensity, residual, fz, claimed);
             }
-            return accepted;
+            return Reported(accepted);
         }
 
         /// <summary>
@@ -393,7 +406,7 @@ namespace MassSpectrometry
         {
             double delta = _options.RelativeTolerance;
             double lnMin = Math.Log(_options.MinMass);
-            int bins = (int)Math.Ceiling((Math.Log(_options.MaxMass) - lnMin) / delta) + 1;
+            int bins = (int)Math.Ceiling((Math.Log(_options.SearchMaxMass) - lnMin) / delta) + 1;
             var vote = new double[bins];
             var massVote = new double[bins]; // intensity × mass, so a candidate sits at the masses that voted, not a bin centre
             var charges = new HashSet<int>[bins];
@@ -408,7 +421,7 @@ namespace MassSpectrometry
                 for (int z = zFrom; z <= zTo; z++)
                 {
                     double mass = z * (mz[i] - Constants.ProtonMass);
-                    if (mass < _options.MinMass || mass > _options.MaxMass) continue;
+                    if (mass < _options.MinMass || mass > _options.SearchMaxMass) continue;
                     int b = (int)((Math.Log(mass) - lnMin) / delta);
                     vote[b] += intensity[i];
                     massVote[b] += intensity[i] * mass;

@@ -344,6 +344,29 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ASpeciesAboveTheReportedRangeIsNotReportedAsItsFractions()
+        {
+            // T-sim R140000_R3b_trap_*: a 111,397 Da dimer (2M) lies above MaxMass (80,000). Every third, fifth or seventh of
+            // its charge states is a complete series at 2M/3, 2M/5, 2M/7, so v13 reported 37,13x Da in nearly every scan.
+            // CSD engine v15: species are searched up to SearchMassFactor × MaxMass, accepted and subtracted like any other
+            // (so they claim their peaks), and only those within [MinMass, MaxMass] are reported.
+            const double dimer = 111_397.2;
+            var peaks = Series(dimer, 99, 26.5, 1e7, 40, 150).Concat(Series(55_707.3, 58.4, 15.6, 1e7, 25, 100));
+            var (mz, y) = Spectrum(peaks);
+            var search = new ChargeLadderSearch(Options() with { MaxCharge = 150 });
+
+            var found = search.Find(mz, y);
+            string list = string.Join(", ", found.Select(h => $"{h.AverageMass:F1} z{h.MinCharge}-{h.MaxCharge} s={h.Score:G3}"));
+
+            // The dimer's even charge states land on M's peaks (2M is 17 Da short of 2·M here, as in T-sim), so M's mass is
+            // pulled a few daltons; that is overlap, not this test's subject.
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - 55_707.3) < 10), Is.EqualTo(1), list);
+            Assert.That(found.All(h => h.AverageMass <= 80_000), Is.True, "nothing above MaxMass is reported: " + list);
+            foreach (int n in new[] { 3, 5, 7 })
+                Assert.That(found.Where(h => Math.Abs(h.AverageMass - dimer / n) < 20), Is.Empty, $"2M/{n}: " + list);
+        }
+
+        [Test]
         public void PartlyResolvedIsotopesWithCompressedSpacingGiveNoOffByOneMasses()
         {
             // Partly resolved isotope peaks are pulled toward one another, so their spacing reads short and the fitted charge
