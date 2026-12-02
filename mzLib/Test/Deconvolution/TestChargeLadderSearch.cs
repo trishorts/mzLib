@@ -586,5 +586,98 @@ namespace Test.Deconvolution
 
             Assert.That(new ChargeLadderSearch(Options()).Find(mz, y), Is.Empty);
         }
+
+        // Decoys (CSD A5). A decoy series sits on a lattice no ion can occupy: label z at charge z + ½, so m/z = M/(z + ½) + p.
+        // Targets and decoys compete in one successive selection; a decoy wins peaks only where a target explains them no
+        // better, so decoys stand for the false targets of chance and of harmonics.
+
+        [Test]
+        public void TheHalfChargeDecoyReadsTheOddChargesAsTheTargetHarmonicReadsTheEven()
+        {
+            // Target M/2 at label z sits at M/(2z): M's even charges, a complete ladder. Decoy M/2 at label k sits at
+            // (M/2)/(k + ½) = M/(2k + 1): M's odd charges, a complete ladder too. The decoy mirrors the commonest false target.
+            var (mz, y) = Spectrum(Series(20_000, 18, 4, 1e6, 10, 28));
+            double MzOf(int z) => (20_000 + z * Proton) / z;
+
+            var hypotheses = new ChargeLadderSearch(Options()).Hypotheses(mz, y, withDecoys: true);
+
+            var harmonic = hypotheses.Single(h => !h.IsDecoy && Math.Abs(h.AverageMass - 10_000) < 1);
+            var decoy = hypotheses.Single(h => h.IsDecoy && Math.Abs(h.AverageMass - 10_000) < 1);
+            Assert.That(harmonic.Matches.Select(m => mz[m.PeakIndex]).OrderBy(v => v),
+                Is.EqualTo(Enumerable.Range(5, 10).Select(z => MzOf(2 * z)).OrderBy(v => v)).Within(1e-6), "the even charges 10–28");
+            Assert.That(decoy.Matches.Select(m => mz[m.PeakIndex]).OrderBy(v => v),
+                Is.EqualTo(Enumerable.Range(5, 9).Select(k => MzOf(2 * k + 1)).OrderBy(v => v)).Within(1e-6), "the odd charges 11–27");
+            Assert.That(decoy.Matches.Select(m => m.Charge), Is.EquivalentTo(Enumerable.Range(5, 9)), "labels, not charges");
+        }
+
+        [Test]
+        public void ALoneSeriesBeatsItsDecoysAndLeavesThemNothing()
+        {
+            var (mz, y) = Spectrum(Series(20_000, 18, 4, 1e6, 10, 28));
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y, withDecoys: true);
+
+            Assert.That(found, Has.Count.EqualTo(1), string.Join(", ", found.Select(h => $"{h.AverageMass:F1}{(h.IsDecoy ? " decoy" : "")}")));
+            Assert.That(found[0].IsDecoy, Is.False);
+            Assert.That(found[0].AverageMass, Is.EqualTo(20_000).Within(0.5));
+        }
+
+        [Test]
+        public void WithoutDecoysTheSearchIsUnchanged()
+        {
+            var rng = new Random(4);
+            var peaks = Series(20_000, 18, 4, 1e6, 10, 28).Concat(Series(33_000, 30, 6, 4e5, 18, 44))
+                .Concat(Enumerable.Range(0, 300).Select(_ => (500 + 2500 * rng.NextDouble(), 3e4 * rng.NextDouble())));
+            var (mz, y) = Spectrum(peaks);
+            var search = new ChargeLadderSearch(Options());
+
+            var plain = search.Find(mz, y).Select(h => (h.AverageMass, h.MinCharge, h.MaxCharge, h.Score, h.IsDecoy)).ToList();
+            var off = search.Find(mz, y, withDecoys: false).Select(h => (h.AverageMass, h.MinCharge, h.MaxCharge, h.Score, h.IsDecoy)).ToList();
+
+            Assert.That(off, Is.EqualTo(plain));
+            Assert.That(plain.Any(h => h.IsDecoy), Is.False);
+        }
+
+        [TestCase(1)]
+        [TestCase(2)]
+        public void TheRefinementCacheChangesNothingWithDecoys(int seed)
+        {
+            var rng = new Random(seed);
+            var peaks = new List<(double Mz, double Intensity)>();
+            for (int s = 0; s < 6; s++)
+            {
+                double mass = 5_000 + 45_000 * rng.NextDouble();
+                double muZ = 0.0009 * mass;
+                peaks.AddRange(Series(mass, muZ, 0.22 * muZ, 1e5 + 1e6 * rng.NextDouble(), Math.Max(1, (int)(muZ * 0.5)), (int)(muZ * 1.6)));
+            }
+            peaks.AddRange(Enumerable.Range(0, 200).Select(_ => (500 + 2500 * rng.NextDouble(), 2e4 * rng.NextDouble())));
+            var (mz, y) = Spectrum(peaks.Where(p => p.Mz >= 500 && p.Mz <= 3000));
+
+            var search = new ChargeLadderSearch(Options() with { MaxNullProbability = 1e-2 });
+            var cached = search.Find(mz, y, withDecoys: true).Select(h => (h.AverageMass, h.MinCharge, h.MaxCharge, h.Score, h.IsDecoy)).ToList();
+            var reference = search.FindWithoutCache(mz, y, withDecoys: true).Select(h => (h.AverageMass, h.MinCharge, h.MaxCharge, h.Score, h.IsDecoy)).ToList();
+
+            Assert.That(cached, Is.EqualTo(reference));
+        }
+
+        [Test]
+        public void ChanceSeriesInRandomPeaksAreAsOftenDecoysAsTargets()
+        {
+            // With no species present every accepted series is chance, so a fair decoy lattice wins as often as the target
+            // one. The null is loosened so chance series pass in useful numbers.
+            var search = new ChargeLadderSearch(Options() with { MaxNullProbability = 1e-2 });
+            int targets = 0, decoys = 0;
+            for (int seed = 0; seed < 60; seed++)
+            {
+                var rng = new Random(1000 + seed);
+                var (mz, y) = Spectrum(Enumerable.Range(0, 600).Select(_ => (500 + 2500 * rng.NextDouble(), 1e4 * Math.Exp(rng.NextDouble() * 2))));
+                foreach (var h in search.Find(mz, y, withDecoys: true))
+                    if (h.IsDecoy) decoys++; else targets++;
+            }
+
+            TestContext.WriteLine($"chance series: targets {targets}, decoys {decoys}");
+            Assert.That(Math.Min(targets, decoys), Is.GreaterThanOrEqualTo(30), $"targets {targets}, decoys {decoys}");
+            Assert.That((double)decoys / targets, Is.InRange(0.67, 1.5), $"targets {targets}, decoys {decoys}");
+        }
     }
 }

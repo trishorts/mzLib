@@ -28,9 +28,11 @@ namespace MassSpectrometry
     /// <summary>One species found as a charge series: its average mass, charge range and the peaks it explains.</summary>
     /// <param name="LogNullProbability">Natural log of the chance of so many hits in its charge range from peaks placed at
     /// random with the spectrum's density.</param>
+    /// <param name="IsDecoy">A decoy series (CSD A5): its charges are labels z standing for z + ½
+    /// (<see cref="ChargeLadderSearch.DecoyChargeOffset"/>), a lattice no ion occupies.</param>
     internal sealed record LadderHypothesis(double AverageMass, int MinCharge, int MaxCharge,
         IReadOnlyList<(int Charge, int PeakIndex)> Matches, double ExplainedIntensity, int MissingInteriorCharges, double Score,
-        double LogNullProbability, int ApexCharge = 0);
+        double LogNullProbability, int ApexCharge = 0, bool IsDecoy = false);
 
     /// <summary>
     /// Finds species in isotopically unresolved MS1 centroids from their charge-state series alone.
@@ -62,10 +64,24 @@ namespace MassSpectrometry
     /// binomial null probability (hits in its charge range from peaks scattered at the local peak density, v2) below
     /// <see cref="ChargeLadderOptions.MaxNullProbability"/>.
     /// </para>
+    /// <para>
+    /// 6. <b>Decoys</b> (optional, CSD A5). Decoy series are searched on the lattice m/z = M/(z + ½) + p, which no ion
+    /// occupies, and compete with targets in the same successive selection. A decoy reads a species' odd charges as the
+    /// target harmonic M/2 reads its even ones, and chance aligns peaks on either lattice alike, so decoys stand for the
+    /// false targets of harmonics and of chance.
+    /// </para>
     /// </remarks>
     internal sealed class ChargeLadderSearch
     {
         private readonly ChargeLadderOptions _options;
+
+        /// <summary>A decoy label z stands for the charge z + this.</summary>
+        internal const double DecoyChargeOffset = 0.5;
+
+        private static double Offset(bool decoy) => decoy ? DecoyChargeOffset : 0;
+
+        /// <summary>A candidate mass on the target or the decoy lattice.</summary>
+        private readonly record struct Candidate(double Mass, bool Decoy);
 
         public ChargeLadderSearch(ChargeLadderOptions options)
         {
@@ -80,7 +96,9 @@ namespace MassSpectrometry
             _options = options;
         }
 
-        public List<LadderHypothesis> Find(double[] mz, double[] intensity)
+        /// <param name="withDecoys">Also search the decoy lattice; decoys compete with targets and are returned with
+        /// <see cref="LadderHypothesis.IsDecoy"/> set.</param>
+        public List<LadderHypothesis> Find(double[] mz, double[] intensity, bool withDecoys = false)
         {
             ArgumentNullException.ThrowIfNull(mz);
             ArgumentNullException.ThrowIfNull(intensity);
@@ -93,7 +111,7 @@ namespace MassSpectrometry
             // Selection by successive subtraction: take the best-explained series, remove its fitted intensities, and score
             // the rest again on what remains. A harmonic loses because it predicts charge states that are empty; a true
             // species sharing peaks with another keeps its own once the other's share is removed.
-            var candidates = Candidates(mz, intensity, fz);
+            var candidates = AllCandidates(mz, intensity, fz, withDecoys);
             double maxLog = Math.Log(_options.MaxNullProbability);
             var residual = (double[])intensity.Clone();
             var claimed = new bool[mz.Length];
@@ -112,12 +130,12 @@ namespace MassSpectrometry
                     if (dirty[c])
                     {
                         touched[c] = new HashSet<int>();
-                        cached[c] = Refine(candidates[c], mz, residual, intensity, fz, claimed, touched[c]);
+                        cached[c] = Refine(candidates[c].Mass, mz, residual, intensity, fz, claimed, touched[c], candidates[c].Decoy);
                         dirty[c] = false;
                     }
                     var h = cached[c];
                     if (h == null || h.LogNullProbability > maxLog || h.Score <= 0) continue;
-                    if (accepted.Any(a => Math.Abs(a.AverageMass - h.AverageMass) <= _options.RelativeTolerance * a.AverageMass)) continue;
+                    if (AlreadyAccepted(accepted, h)) continue;
                     if (best == null || h.Score > best.Score) best = h;
                 }
                 if (best == null) break;
@@ -125,7 +143,7 @@ namespace MassSpectrometry
                 var changed = Subtract(best, mz, intensity, residual, fz, claimed);
                 for (int c = 0; c < candidates.Count; c++)
                     if (!dirty[c] && touched[c] != null && touched[c]!.Overlaps(changed)) dirty[c] = true;
-                foreach (double m in NewCandidates(candidates, accepted, mz, residual, fz))
+                foreach (var m in NewCandidates(candidates, accepted, mz, residual, fz, withDecoys))
                 {
                     candidates.Add(m);
                     cached.Add(null);
@@ -142,21 +160,37 @@ namespace MassSpectrometry
         /// is subtracted it is, so it competes with its own fractions on equal terms. CSD engine v16. A maximum inside an
         /// accepted species' own isotope envelope is what its subtraction left, not a new species (v17).
         /// </summary>
-        private List<double> NewCandidates(List<double> existing, List<LadderHypothesis> accepted, double[] mz, double[] residual,
-            int[] featureCharge)
+        private List<Candidate> NewCandidates(List<Candidate> existing, List<LadderHypothesis> accepted, double[] mz, double[] residual,
+            int[] featureCharge, bool withDecoys)
         {
-            var sorted = existing.OrderBy(m => m).ToArray();
-            var fresh = new List<double>();
-            foreach (double m in Candidates(mz, residual, featureCharge))
+            var fresh = new List<Candidate>();
+            // Each lattice is re-voted on its own: a species' leftover lies on the lattice it was found on.
+            foreach (bool decoy in withDecoys ? new[] { false, true } : new[] { false })
             {
-                int i = Array.BinarySearch(sorted, m);
-                if (i < 0) i = ~i;
-                double tol = _options.RelativeTolerance * m;
-                bool near = (i < sorted.Length && sorted[i] - m <= tol) || (i > 0 && m - sorted[i - 1] <= tol);
-                if (!near && !accepted.Any(a => WithinOwnEnvelope(m, a.AverageMass))) fresh.Add(m);
+                var sorted = existing.Where(c => c.Decoy == decoy).Select(c => c.Mass).OrderBy(m => m).ToArray();
+                var own = accepted.Where(a => a.IsDecoy == decoy).ToList();
+                foreach (double m in Candidates(mz, residual, featureCharge, decoy))
+                {
+                    int i = Array.BinarySearch(sorted, m);
+                    if (i < 0) i = ~i;
+                    double tol = _options.RelativeTolerance * m;
+                    bool near = (i < sorted.Length && sorted[i] - m <= tol) || (i > 0 && m - sorted[i - 1] <= tol);
+                    if (!near && !own.Any(a => WithinOwnEnvelope(m, a.AverageMass))) fresh.Add(new Candidate(m, decoy));
+                }
             }
             return fresh;
         }
+
+        private List<Candidate> AllCandidates(double[] mz, double[] intensity, int[] featureCharge, bool withDecoys)
+        {
+            var all = Candidates(mz, intensity, featureCharge, false).Select(m => new Candidate(m, false)).ToList();
+            if (withDecoys) all.AddRange(Candidates(mz, intensity, featureCharge, true).Select(m => new Candidate(m, true)));
+            return all;
+        }
+
+        /// <summary>An accepted series on the same lattice within the relative tolerance: the same species again.</summary>
+        private bool AlreadyAccepted(List<LadderHypothesis> accepted, LadderHypothesis h) =>
+            accepted.Any(a => a.IsDecoy == h.IsDecoy && Math.Abs(a.AverageMass - h.AverageMass) <= _options.RelativeTolerance * a.AverageMass);
 
         /// <summary>Half the width of a species' own isotope envelope: 3σ of the averagine mass spread, σ ≈ 0.0232·√M Da.</summary>
         internal static double OwnEnvelopeHalfWidth(double mass) => 3 * 0.0232 * Math.Sqrt(mass);
@@ -183,12 +217,12 @@ namespace MassSpectrometry
         /// reference the cached <see cref="Find"/> is tested against.
         /// </summary>
         internal List<LadderHypothesis> FindWithoutCache(double[] mz, double[] intensity,
-            List<(LadderHypothesis Accepted, List<LadderHypothesis> Contenders)>? trace = null)
+            List<(LadderHypothesis Accepted, List<LadderHypothesis> Contenders)>? trace = null, bool withDecoys = false)
         {
             if (mz.Length == 0) return new List<LadderHypothesis>();
             var (fmz, fy, fz) = BuildFeatures(mz, intensity);
             mz = fmz; intensity = fy;
-            var candidates = Candidates(mz, intensity, fz);
+            var candidates = AllCandidates(mz, intensity, fz, withDecoys);
             double maxLog = Math.Log(_options.MaxNullProbability);
             var residual = (double[])intensity.Clone();
             var claimed = new bool[mz.Length];
@@ -197,11 +231,11 @@ namespace MassSpectrometry
             {
                 LadderHypothesis? best = null;
                 var contenders = trace == null ? null : new List<LadderHypothesis>();
-                foreach (double m in candidates)
+                foreach (var m in candidates)
                 {
-                    var h = Refine(m, mz, residual, intensity, fz, claimed, null);
+                    var h = Refine(m.Mass, mz, residual, intensity, fz, claimed, null, m.Decoy);
                     if (h == null || h.LogNullProbability > maxLog || h.Score <= 0) continue;
-                    if (accepted.Any(a => Math.Abs(a.AverageMass - h.AverageMass) <= _options.RelativeTolerance * a.AverageMass)) continue;
+                    if (AlreadyAccepted(accepted, h)) continue;
                     contenders?.Add(h);
                     if (best == null || h.Score > best.Score) best = h;
                 }
@@ -209,7 +243,7 @@ namespace MassSpectrometry
                 accepted.Add(best);
                 trace?.Add((best, contenders!.OrderByDescending(c => c.Score).Take(6).ToList()));
                 Subtract(best, mz, intensity, residual, fz, claimed);
-                candidates.AddRange(NewCandidates(candidates, accepted, mz, residual, fz));
+                candidates.AddRange(NewCandidates(candidates, accepted, mz, residual, fz, withDecoys));
             }
             return Reported(accepted);
         }
@@ -228,7 +262,7 @@ namespace MassSpectrometry
         {
             var fit = Fit(h, residual);
             var changed = new HashSet<int>();
-            double ownMass = OwnEnvelopeHalfWidth(h.AverageMass);
+            double ownMass = OwnEnvelopeHalfWidth(h.AverageMass), offset = Offset(h.IsDecoy);
             void Reduce(int j, double keep)
             {
                 if (!claimed[j]) { claimed[j] = true; changed.Add(j); }
@@ -239,10 +273,11 @@ namespace MassSpectrometry
             }
             for (int k = 0; k < h.Matches.Count; k++)
             {
-                var (z, i) = h.Matches[k];
+                var (label, i) = h.Matches[k];
                 if (!(residual[i] > 0)) continue;
                 double keep = Math.Max(0, 1 - fit[k] / residual[i]);
                 Reduce(i, keep);
+                double z = label + offset;
                 double centre = h.AverageMass / z + Constants.ProtonMass, half = ownMass / z, maxGap = 1.5 * 1.00335483507 / z;
                 foreach (int dir in new[] { 1, -1 })
                 {
@@ -272,30 +307,30 @@ namespace MassSpectrometry
             var prefix = new System.Text.StringBuilder();
             if (afterRounds > 0)
             {
-                var candidates = Candidates(fmz, spectrum, fz);
+                var candidates = AllCandidates(fmz, spectrum, fz, false);
                 double maxLog = Math.Log(_options.MaxNullProbability);
                 var accepted = new List<LadderHypothesis>();
                 for (int round = 0; round < afterRounds; round++)
                 {
                     LadderHypothesis? best = null;
-                    foreach (double m in candidates)
+                    foreach (var m in candidates)
                     {
-                        var c0 = Refine(m, fmz, fy, spectrum, fz, claimed, null);
+                        var c0 = Refine(m.Mass, fmz, fy, spectrum, fz, claimed, null, m.Decoy);
                         if (c0 == null || c0.LogNullProbability > maxLog || c0.Score <= 0) continue;
-                        if (accepted.Any(a => Math.Abs(a.AverageMass - c0.AverageMass) <= _options.RelativeTolerance * a.AverageMass)) continue;
+                        if (AlreadyAccepted(accepted, c0)) continue;
                         if (best == null || c0.Score > best.Score) best = c0;
                     }
                     if (best == null) break;
                     accepted.Add(best);
                     Subtract(best, fmz, spectrum, fy, fz, claimed);
-                    candidates.AddRange(NewCandidates(candidates, accepted, fmz, fy, fz));
+                    candidates.AddRange(NewCandidates(candidates, accepted, fmz, fy, fz, false));
                     prefix.AppendLine($"after round {round}: subtracted {best.AverageMass.ToString("F2", inv)}");
                 }
             }
-            var h = Refine(mass, fmz, fy, spectrum, fz, afterRounds > 0 ? claimed : null, null);
+            var h = Refine(mass, fmz, fy, spectrum, fz, afterRounds > 0 ? claimed : null, null, false);
             if (h == null)
             {
-                var raw = Match(mass, fmz, fy, fz, null, null);
+                var raw = Match(mass, fmz, fy, fz, null, null, 0);
                 int unclaimed = raw.Count(m => !claimed[m.PeakIndex]);
                 return prefix + $"{mass.ToString("F2", inv)}: no hypothesis ({raw.Count} contiguous matches, {unclaimed} unclaimed)" + Environment.NewLine;
             }
@@ -314,11 +349,12 @@ namespace MassSpectrometry
         }
 
         /// <summary>Every refined, significant hypothesis on the unsubtracted spectrum, best first (diagnostics and tests).</summary>
-        internal List<LadderHypothesis> Hypotheses(double[] mz, double[] intensity)
+        internal List<LadderHypothesis> Hypotheses(double[] mz, double[] intensity, bool withDecoys = false)
         {
             double maxLog = Math.Log(_options.MaxNullProbability);
             var (fmz, fy, fz) = BuildFeatures(mz, intensity);
-            return Candidates(fmz, fy, fz).Select(m => Refine(m, fmz, fy, fy, fz, null, null)).Where(h => h != null).Select(h => h!)
+            return AllCandidates(fmz, fy, fz, withDecoys).Select(m => Refine(m.Mass, fmz, fy, fy, fz, null, null, m.Decoy))
+                .Where(h => h != null).Select(h => h!)
                 .Where(h => h.LogNullProbability <= maxLog)
                 .OrderByDescending(h => h.Score).ToList();
         }
@@ -446,9 +482,11 @@ namespace MassSpectrometry
             return score;
         }
 
-        /// <summary>Masses at local maxima of the charge-series vote that enough distinct charges support.</summary>
-        private List<double> Candidates(double[] mz, double[] intensity, int[] featureCharge)
+        /// <summary>Masses at local maxima of the charge-series vote that enough distinct charges support. On the decoy
+        /// lattice a peak votes for (z + ½)·(x − p) at each label z; a cluster votes at the label of its own charge.</summary>
+        private List<double> Candidates(double[] mz, double[] intensity, int[] featureCharge, bool decoy)
         {
+            double offset = Offset(decoy);
             double delta = _options.RelativeTolerance;
             double lnMin = Math.Log(_options.MinMass);
             int bins = (int)Math.Ceiling((Math.Log(_options.SearchMaxMass) - lnMin) / delta) + 1;
@@ -465,7 +503,7 @@ namespace MassSpectrometry
                 int zTo = featureCharge[i] > 0 ? featureCharge[i] : _options.MaxCharge;
                 for (int z = zFrom; z <= zTo; z++)
                 {
-                    double mass = z * (mz[i] - Constants.ProtonMass);
+                    double mass = (z + offset) * (mz[i] - Constants.ProtonMass);
                     if (mass < _options.MinMass || mass > _options.SearchMaxMass) continue;
                     int b = (int)((Math.Log(mass) - lnMin) / delta);
                     vote[b] += intensity[i];
@@ -499,17 +537,19 @@ namespace MassSpectrometry
         /// window holding one abstains from the null probability and the score (v12): the accepted species explains that
         /// window, so it is evidence neither for nor against this one. A harmonic of an accepted species, whose windows all
         /// hold its peaks, is left with no evidence; a true 2M keeps its odd charges.</param>
+        /// <param name="decoy">Refine on the decoy lattice: label z stands for charge z + ½.</param>
         private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, double[] spectrum, int[] featureCharge,
-            bool[]? claimed, HashSet<int>? touched)
+            bool[]? claimed, HashSet<int>? touched, bool decoy)
         {
+            double offset = Offset(decoy);
             List<(int Charge, int PeakIndex)> matches = new();
             for (int iteration = 0; iteration < 3; iteration++)
             {
-                matches = Match(mass, mz, intensity, featureCharge, claimed, touched);
+                matches = Match(mass, mz, intensity, featureCharge, claimed, touched, offset);
                 // A charge state fixed by a resolved isotope cluster counts twice toward MinCharges (v4).
                 if (matches.Count + matches.Count(m => featureCharge[m.PeakIndex] > 0) < _options.MinCharges) return null;
                 double w = matches.Sum(m => intensity[m.PeakIndex]);
-                mass = matches.Sum(m => intensity[m.PeakIndex] * m.Charge * (mz[m.PeakIndex] - Constants.ProtonMass)) / w;
+                mass = matches.Sum(m => intensity[m.PeakIndex] * (m.Charge + offset) * (mz[m.PeakIndex] - Constants.ProtonMass)) / w;
             }
 
             int zLo = matches.Min(m => m.Charge), zHi = matches.Max(m => m.Charge);
@@ -520,7 +560,7 @@ namespace MassSpectrometry
                 for (int z = zLo; z <= zHi; z++)
                 {
                     if (matched.Contains(z)) continue;
-                    double target = mass / z + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
+                    double target = mass / (z + offset) + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
                     for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
                         if (claimed[i]) { abstaining.Add(z); break; }
                 }
@@ -530,9 +570,9 @@ namespace MassSpectrometry
             // Two or more charge states fixed by resolved isotope clusters are not chance (v4).
             double logNull = matches.Count(m => featureCharge[m.PeakIndex] > 0) >= 2
                 ? double.NegativeInfinity
-                : LogNullProbability(mass, zLo, zHi, abstaining, matches.Select(m => intensity[m.PeakIndex]).ToList(), mz, spectrum);
+                : LogNullProbability(mass, zLo, zHi, abstaining, matches.Select(m => intensity[m.PeakIndex]).ToList(), mz, spectrum, offset);
             var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0, logNull,
-                matches.MaxBy(m => intensity[m.PeakIndex]).Charge);
+                matches.MaxBy(m => intensity[m.PeakIndex]).Charge, decoy);
             return hypothesis with { Score = SmoothScore(hypothesis, intensity, abstaining) };
         }
 
@@ -548,7 +588,7 @@ namespace MassSpectrometry
         /// because weak peaks crowd it (CSD engine v7).
         /// </summary>
         private double LogNullProbability(double mass, int zLo, int zHi, IReadOnlySet<int> abstaining, IReadOnlyList<double> matchedIntensities,
-            double[] mz, double[] intensity)
+            double[] mz, double[] intensity, double offset)
         {
             // v12: windows an accepted species explains abstain; the binomial runs over the rest.
             var windows = Enumerable.Range(zLo, zHi - zLo + 1).Where(z => !abstaining.Contains(z)).ToList();
@@ -562,7 +602,7 @@ namespace MassSpectrometry
             var spans = new double[n];
             for (int w = 0; w < n; w++)
             {
-                int z = windows[w];
+                double z = windows[w] + offset;
                 double target = mass / z + Constants.ProtonMass;
                 double own = Math.Min(halfWindow * 0.9, ownMass / z + _options.RelativeTolerance * target);
                 var near = new List<double>();
@@ -612,14 +652,15 @@ namespace MassSpectrometry
         /// Only as many consecutive abstaining charges as such a coincidence can span are bridged
         /// (<see cref="MaxBridgedCharges"/>, v19): a longer stretch is a fraction lying along an accepted species.
         /// </summary>
+        /// <param name="offset">0 for targets; for decoys label z stands for charge z + offset.</param>
         private List<(int Charge, int PeakIndex)> Match(double mass, double[] mz, double[] intensity, int[] featureCharge, bool[]? claimed,
-            HashSet<int>? touched)
+            HashSet<int>? touched, double offset)
         {
             var all = new List<(int Charge, int PeakIndex)>();
             var abstaining = new HashSet<int>();
             for (int z = _options.MinCharge; z <= _options.MaxCharge; z++)
             {
-                double target = mass / z + Constants.ProtonMass;
+                double target = mass / (z + offset) + Constants.ProtonMass;
                 double tol = target * _options.RelativeTolerance;
                 int lo = LowerBound(mz, target - tol);
                 int best = -1;
