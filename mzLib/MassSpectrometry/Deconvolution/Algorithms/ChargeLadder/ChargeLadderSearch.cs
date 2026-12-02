@@ -205,12 +205,42 @@ namespace MassSpectrometry
         /// Diagnostics: the refinement of one candidate mass on the unsubtracted spectrum, with each match's charge, m/z,
         /// observed and own (neighbour-capped) intensity, and the smooth fit; or why there is none.
         /// </summary>
-        internal string Explain(double mass, double[] mz, double[] intensity)
+        /// <param name="afterRounds">Explain on the residual after this many rounds of selection (0: the unsubtracted spectrum).</param>
+        internal string Explain(double mass, double[] mz, double[] intensity, int afterRounds = 0)
         {
             var inv = System.Globalization.CultureInfo.InvariantCulture;
-            var (fmz, fy, fz) = BuildFeatures(mz, intensity);
-            var h = Refine(mass, fmz, fy, fy, fz, null, null);
-            if (h == null) return $"{mass.ToString("F2", inv)}: no hypothesis ({Match(mass, fmz, fy, fz, null).Count} contiguous matches)";
+            var (fmz, spectrum, fz) = BuildFeatures(mz, intensity);
+            var fy = (double[])spectrum.Clone();
+            var claimed = new bool[fmz.Length];
+            var prefix = new System.Text.StringBuilder();
+            if (afterRounds > 0)
+            {
+                var candidates = Candidates(fmz, spectrum, fz);
+                double maxLog = Math.Log(_options.MaxNullProbability);
+                var accepted = new List<LadderHypothesis>();
+                for (int round = 0; round < afterRounds; round++)
+                {
+                    LadderHypothesis? best = null;
+                    foreach (double m in candidates)
+                    {
+                        var c0 = Refine(m, fmz, fy, spectrum, fz, claimed, null);
+                        if (c0 == null || c0.LogNullProbability > maxLog || c0.Score <= 0) continue;
+                        if (accepted.Any(a => Math.Abs(a.AverageMass - c0.AverageMass) <= _options.RelativeTolerance * a.AverageMass)) continue;
+                        if (best == null || c0.Score > best.Score) best = c0;
+                    }
+                    if (best == null) break;
+                    accepted.Add(best);
+                    Subtract(best, fmz, spectrum, fy, fz, claimed);
+                    prefix.AppendLine($"after round {round}: subtracted {best.AverageMass.ToString("F2", inv)}");
+                }
+            }
+            var h = Refine(mass, fmz, fy, spectrum, fz, afterRounds > 0 ? claimed : null, null);
+            if (h == null)
+            {
+                var raw = Match(mass, fmz, fy, fz, null);
+                int unclaimed = raw.Count(m => !claimed[m.PeakIndex]);
+                return prefix + $"{mass.ToString("F2", inv)}: no hypothesis ({raw.Count} contiguous matches, {unclaimed} unclaimed)" + Environment.NewLine;
+            }
             var own = OwnIntensities(h, fy);
             var c = SmoothCoefficients(own);
             var sb = new System.Text.StringBuilder();
@@ -222,7 +252,7 @@ namespace MassSpectrometry
                 sb.AppendLine($"  z{z} mz={fmz[i].ToString("F4", inv)} obs={fy[i].ToString("G4", inv)} own={own[z].ToString("G4", inv)} " +
                               $"fit={f.ToString("G4", inv)}{(fz[i] > 0 ? $" cluster z{fz[i]}" : "")}");
             }
-            return sb.ToString();
+            return prefix + sb.ToString();
         }
 
         /// <summary>Every refined, significant hypothesis on the unsubtracted spectrum, best first (diagnostics and tests).</summary>
@@ -517,8 +547,10 @@ namespace MassSpectrometry
 
         /// <summary>
         /// Resolved isotope clusters become single features (CSD engine v4). Starting from the strongest unassigned peak,
-        /// for each charge z whose isotope spacing 1.00335/z exceeds three isotope tolerances, walk up and down in steps of
-        /// that spacing, taking the strongest unassigned peak within <see cref="ChargeLadderOptions.IsotopeTolerancePpm"/>.
+        /// for each charge z walk up and down in steps of the isotope spacing 1.00335/z, taking the strongest unassigned peak
+        /// within <see cref="ChargeLadderOptions.IsotopeTolerancePpm"/>, or within a third of the spacing where that is
+        /// tighter, so neighbouring isotope windows never overlap (v9; v4–v8 skipped such charges, and at 140k the true
+        /// charge of a large protein was never tried).
         /// The charge giving the most peaks wins (ties to the higher charge), and at least
         /// <see cref="ChargeLadderOptions.MinClusterIsotopes"/> peaks make a cluster. A cluster becomes one feature at its
         /// intensity-weighted mean m/z (the average-mass m/z when the envelope is complete) with its summed intensity and
@@ -533,14 +565,16 @@ namespace MassSpectrometry
             foreach (int i in Enumerable.Range(0, n).OrderByDescending(k => intensity[k]))
             {
                 if (assigned[i] || !(intensity[i] > 0)) continue;
-                double tol = _options.IsotopeTolerancePpm * 1e-6 * mz[i];
+                double configuredTol = _options.IsotopeTolerancePpm * 1e-6 * mz[i];
                 List<int>? best = null;
                 int bestZ = 0;
+                double bestDeviation = double.PositiveInfinity;
                 for (int z = _options.MaxCharge; z >= _options.MinCharge; z--)
                 {
                     double d = spacing / z;
-                    if (d < 3 * tol) continue; // isotopes this close cannot be told apart at this tolerance
+                    double tol = Math.Min(configuredTol, d / 3);
                     var members = new List<int> { i };
+                    var steps = new List<int> { 0 };
                     foreach (int dir in new[] { 1, -1 })
                         for (int k = 1; ; k++)
                         {
@@ -550,14 +584,25 @@ namespace MassSpectrometry
                                 if (!assigned[j] && j != i && intensity[j] > 0 && (pick < 0 || intensity[j] > intensity[pick])) pick = j;
                             if (pick < 0) break;
                             members.Add(pick);
+                            steps.Add(dir * k);
                         }
-                    if (members.Count < _options.MinClusterIsotopes || (best != null && members.Count <= best.Count)) continue;
+                    if (members.Count < _options.MinClusterIsotopes) continue;
+                    // v9: the members' own spacing (least-squares slope of m/z on isotope step) fixes the charge. A walk at
+                    // z ± 1 drifts by only d/z per step, so at high charge it collects the same isotopes; it is kept only if
+                    // its charge is within half a unit of the fitted one, and among equal counts the nearer charge wins.
+                    double kMean = steps.Average(), mMean = members.Average(j => mz[j]);
+                    double sxx = steps.Sum(k => (k - kMean) * (k - kMean));
+                    double sxy = steps.Select((k, q) => (k - kMean) * (mz[members[q]] - mMean)).Sum();
+                    double deviation = Math.Abs(spacing / (sxy / sxx) - z);
+                    if (!(deviation <= 0.5)) continue;
+                    if (best != null && (members.Count < best.Count || (members.Count == best.Count && deviation >= bestDeviation))) continue;
                     // v5: a real envelope shows most of the isotopes averagine predicts for its mass; a few peaks that
                     // happen to sit one spacing apart in a dense spectrum do not.
                     double clusterMz = members.Sum(j => intensity[j] * mz[j]) / members.Sum(j => intensity[j]);
                     if (members.Count < Math.Ceiling(0.5 * ExpectedIsotopes(z * (clusterMz - Constants.ProtonMass)))) continue;
                     best = members;
                     bestZ = z;
+                    bestDeviation = deviation;
                 }
                 if (best == null) continue;
                 // v6: every other (or every third) isotope of a higher charge also walks as a cluster; it is not made.
@@ -591,7 +636,8 @@ namespace MassSpectrometry
                     for (int j = 1; j < f && all; j++)
                     {
                         double target = mz[sorted[a]] + j * isotopeSpacingMz / f;
-                        double tol = _options.IsotopeTolerancePpm * 1e-6 * target;
+                        // windows at 1/f of the spacing stay clear of the members themselves (v9)
+                        double tol = Math.Min(_options.IsotopeTolerancePpm * 1e-6 * target, isotopeSpacingMz / (3 * f));
                         all = false;
                         for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
                             if (intensity[i] >= floor) { all = true; break; }

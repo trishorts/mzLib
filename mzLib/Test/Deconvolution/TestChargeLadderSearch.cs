@@ -301,6 +301,26 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void AFewResolvedChargeStatesAtHighChargeAreFound()
+        {
+            // 40 kDa at z 44–46 only, isotopes resolved (as at 140k) with 1 ppm centroid jitter. The isotope spacing
+            // (≈ 0.022 Th at m/z 890) is under three 10 ppm tolerances, so v4–v8 never tried these charges as clusters, and
+            // three charge states are too few without them. CSD engine v9: at a charge whose spacing is too fine for the
+            // configured tolerance, the walk uses a third of the spacing instead of skipping the charge.
+            const double mass = 40_000, sigmaMass = 4.64;
+            var rng = new Random(9);
+            var peaks = new[] { 44, 45, 46 }.SelectMany(z => Resolved(mass, z, 1e6, sigmaMass))
+                .Select(p => (p.Mz * (1 + 1e-6 * (2 * rng.NextDouble() - 1)), p.Intensity));
+            var (mz, y) = Spectrum(peaks);
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - mass) < 1.0), Is.EqualTo(1),
+                string.Join(", ", found.Select(h => $"{h.AverageMass:F2} z{h.MinCharge}-{h.MaxCharge}")));
+            Assert.That(found, Has.Count.EqualTo(1), string.Join(", ", found.Select(h => $"{h.AverageMass:F2} z{h.MinCharge}-{h.MaxCharge}")));
+        }
+
+        [Test]
         public void ASeriesFarAboveWeakNeighboursIsNotChance()
         {
             // As IGF-I (9.1 kDa) in a Pierce standard run (MSV000084001 FD2, scan 546): each charge state stands 10–60 times
