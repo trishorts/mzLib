@@ -261,6 +261,21 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void DenseRandomPeaksDoNotFormChargeCertainClusters()
+        {
+            // At high resolving power spectra are dense. Three random peaks a spacing 1.00335/z apart within 10 ppm are then
+            // common, and v4 took them as charge-certain clusters that paired up into series (T-sim 140k, 30–70 kDa:
+            // precision 1–5%). CSD engine v5: a cluster must hold at least half the isotopes the averagine envelope of its
+            // implied mass shows above 20% of its maximum.
+            var rng = new Random(5);
+            var (mz, y) = Spectrum(Enumerable.Range(0, 3000).Select(_ => (500 + 2500 * rng.NextDouble(), 1e4 * (0.5 + rng.NextDouble()))));
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            Assert.That(found, Is.Empty, string.Join(", ", found.Take(10).Select(h => $"{h.AverageMass:F1} z{h.MinCharge}-{h.MaxCharge}")));
+        }
+
+        [Test]
         public void UniformNoiseGivesNoSpecies()
         {
             var rng = new Random(7);

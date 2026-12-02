@@ -433,11 +433,13 @@ namespace MassSpectrometry
                             if (pick < 0) break;
                             members.Add(pick);
                         }
-                    if (members.Count >= _options.MinClusterIsotopes && (best == null || members.Count > best.Count))
-                    {
-                        best = members;
-                        bestZ = z;
-                    }
+                    if (members.Count < _options.MinClusterIsotopes || (best != null && members.Count <= best.Count)) continue;
+                    // v5: a real envelope shows most of the isotopes averagine predicts for its mass; a few peaks that
+                    // happen to sit one spacing apart in a dense spectrum do not.
+                    double clusterMz = members.Sum(j => intensity[j] * mz[j]) / members.Sum(j => intensity[j]);
+                    if (members.Count < Math.Ceiling(0.5 * ExpectedIsotopes(z * (clusterMz - Constants.ProtonMass)))) continue;
+                    best = members;
+                    bestZ = z;
                 }
                 if (best == null) continue;
                 foreach (int j in best) assigned[j] = true;
@@ -448,6 +450,20 @@ namespace MassSpectrometry
                 if (!assigned[i] && intensity[i] > 0) features.Add((mz[i], intensity[i], 0));
             features.Sort((a, b) => a.Mz.CompareTo(b.Mz));
             return (features.Select(f => f.Mz).ToArray(), features.Select(f => f.Y).ToArray(), features.Select(f => f.Z).ToArray());
+        }
+
+        private static readonly Averagine AveragineModel = new();
+
+        /// <summary>
+        /// How many isotopes of the mzLib averagine envelope nearest <paramref name="mass"/> reach 20% of its most intense
+        /// one (about 3 at 3 kDa, 12 at 20 kDa, 17 at 40 kDa). The averagine tables are precomputed and read-only.
+        /// </summary>
+        private static int ExpectedIsotopes(double mass)
+        {
+            if (!(mass > 0)) return 0;
+            double[] y = AveragineModel.GetAllTheoreticalIntensities(AveragineModel.GetMostIntenseMassIndex(mass));
+            double max = y.Max();
+            return y.Count(v => v >= 0.2 * max);
         }
 
         private static int LowerBound(double[] values, double target)
