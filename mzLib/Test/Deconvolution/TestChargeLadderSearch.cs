@@ -324,6 +324,26 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ContaminationAtTheEdgeOfASeriesStillGivesAPeakedFit()
+        {
+            // T-sim R140000_R3b_single_high scan 3: the half (28,913.8 Da) of a weak 57,831 Da series. Its charge states
+            // z12–z57 are M's even ones (a smooth curve peaking near z31 at ~6e3), but two background peaks with no
+            // contributing species (2891.56, 2.0e6; 2629.21, 4.8e6) sit in its lowest windows, z10 and z11. v13's prefilter
+            // compared each charge state with the median of z ± 3, which at the edge holds four points, two of them these;
+            // neither was set aside, no concave fit was found, and M/2 took the unpenalised fallback score (4.2e6) over M's
+            // 1.8e5. CSD engine v14: the neighbourhood is the seven nearest matched charge states, shifted inward at an edge.
+            var own = Enumerable.Range(12, 46).ToDictionary(z => z, z => 6e3 * Math.Exp(-0.5 * Math.Pow((z - 31) / 7.3, 2)));
+            own[10] = 2.04e6;
+            own[11] = 2.04e6;
+
+            var fit = ChargeLadderSearch.SmoothCoefficients(own);
+
+            Assert.That(fit, Is.Not.Null, "a peaked fit exists once the edge contamination is set aside");
+            double atApex = Math.Exp(fit!.Value.A + fit.Value.B * 31 + fit.Value.C * 31 * 31);
+            Assert.That(atApex, Is.EqualTo(6e3).Within(0.1 * 6e3));
+        }
+
+        [Test]
         public void PartlyResolvedIsotopesWithCompressedSpacingGiveNoOffByOneMasses()
         {
             // Partly resolved isotope peaks are pulled toward one another, so their spacing reads short and the fitted charge

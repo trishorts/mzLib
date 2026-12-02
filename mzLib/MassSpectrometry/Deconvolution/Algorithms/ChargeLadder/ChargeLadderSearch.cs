@@ -302,15 +302,19 @@ namespace MassSpectrometry
             return own;
         }
 
-        private static (double A, double B, double C)? SmoothCoefficients(Dictionary<int, double> own)
+        internal static (double A, double B, double C)? SmoothCoefficients(Dictionary<int, double> own)
         {
-            var points = own.Where(p => p.Value > 0).Select(p => (Z: (double)p.Key, Y: p.Value)).ToList();
+            var points = own.Where(p => p.Value > 0).Select(p => (Z: (double)p.Key, Y: p.Value)).OrderBy(p => p.Z).ToList();
             // v13: a run of up to three contaminated charge states escapes the neighbour cap and drags the first fit so far
             // that none sits twice above it. Before fitting, set aside those more than twice the median of their
-            // neighbourhood (z ± 3); a smooth distribution never is, and a run of three still leaves the median clean.
-            var clean = points.Where(p =>
+            // neighbourhood; a smooth distribution never is, and a run of three still leaves the median of seven clean.
+            // v14: the neighbourhood is the seven nearest matched charge states (three on each side, shifted inward at the
+            // series' edges), not z ± 3, which at an edge held four points and let two contaminants keep each other.
+            const int Neighbourhood = 7;
+            var clean = points.Where((p, i) =>
             {
-                var near = points.Where(q => Math.Abs(q.Z - p.Z) <= 3).Select(q => q.Y).OrderBy(v => v).ToList();
+                int from = Math.Max(0, Math.Min(i - Neighbourhood / 2, points.Count - Neighbourhood));
+                var near = points.Skip(from).Take(Neighbourhood).Select(q => q.Y).OrderBy(v => v).ToList();
                 double median = near.Count % 2 == 1 ? near[near.Count / 2] : 0.5 * (near[near.Count / 2 - 1] + near[near.Count / 2]);
                 return p.Y <= 2 * median;
             }).ToList();
