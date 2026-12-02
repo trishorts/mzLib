@@ -322,12 +322,17 @@ namespace MassSpectrometry
         {
             int n = zHi - zLo + 1;
             double halfWindow = _options.LocalDensityHalfWindow;
+            // v3: the series' own isotope envelope (±3σ of the averagine mass spread, σ ≈ 0.0232·√M Da, at that charge) is
+            // not crowding; only the rest of the neighbourhood is counted.
+            double ownMass = 3 * 0.0232 * Math.Sqrt(mass);
             double p = 0;
             for (int z = zLo; z <= zHi; z++)
             {
                 double target = mass / z + Constants.ProtonMass;
-                int count = LowerBound(mz, target + halfWindow) - LowerBound(mz, target - halfWindow);
-                double density = (count + 1) / (2 * halfWindow);
+                double own = Math.Min(halfWindow * 0.9, ownMass / z + _options.RelativeTolerance * target);
+                int count = (LowerBound(mz, target - own) - LowerBound(mz, target - halfWindow))
+                          + (LowerBound(mz, target + halfWindow) - LowerBound(mz, target + own));
+                double density = (count + 1) / (2 * (halfWindow - own));
                 p += 1 - Math.Exp(-density * 2 * _options.RelativeTolerance * target);
             }
             p = Math.Clamp(p / n, 1e-12, 1 - 1e-12);

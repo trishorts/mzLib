@@ -200,6 +200,28 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ASeriesWithResolvedIsotopesIsNotItsOwnCrowd()
+        {
+            // At high resolving power each charge state is a cluster of isotope peaks 1.003/z apart. v2 counted those as local
+            // crowding, so a real series looked like chance (T-sim R2 recall at 70k fell from 72% to 11%). CSD engine v3: the
+            // neighbourhood excludes the series' own isotope envelope (±3σ of averagine width at that charge).
+            const double mass = 20_000, sigmaMass = 3.3; // averagine σ near 20 kDa
+            var peaks = new List<(double Mz, double Intensity)>();
+            for (int z = 12; z <= 28; z++)
+            {
+                double h = 1e6 * Math.Exp(-0.5 * Math.Pow((z - 18) / 4.0, 2));
+                for (int k = -10; k <= 10; k++)
+                    peaks.Add(((mass + k * 1.00335 + z * Proton) / z, h * Math.Exp(-0.5 * Math.Pow(k * 1.00335 / sigmaMass, 2))));
+            }
+            var (mz, y) = Spectrum(peaks.Where(p => p.Intensity > 1e3));
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - mass) < 8), Is.GreaterThanOrEqualTo(1),
+                string.Join(", ", found.Select(h => $"{h.AverageMass:F1}")));
+        }
+
+        [Test]
         public void UniformNoiseGivesNoSpecies()
         {
             var rng = new Random(7);
