@@ -221,6 +221,45 @@ namespace Test.Deconvolution
                 string.Join(", ", found.Select(h => $"{h.AverageMass:F1}")));
         }
 
+        /// <summary>A charge state as resolved isotope peaks around the average-mass m/z (σ in daltons of the envelope).</summary>
+        private static IEnumerable<(double Mz, double Intensity)> Resolved(double averageMass, int z, double height, double sigmaMass)
+        {
+            for (int k = -12; k <= 12; k++)
+            {
+                double y = height * Math.Exp(-0.5 * Math.Pow(k * 1.00335 / sigmaMass, 2));
+                if (y > 1e-3 * height) yield return ((averageMass + k * 1.00335 + z * Proton) / z, y);
+            }
+        }
+
+        [Test]
+        public void ASmallProteinWithAFewResolvedChargeStatesIsFound()
+        {
+            // 3 kDa at z 2–4 (three charge states, fewer than MinCharges) with resolved isotopes, as at R ≥ 17.5k. The
+            // isotope clusters fix each charge, so the short series is enough. CSD engine v4 (joint isotope path).
+            var peaks = Resolved(3_000, 2, 4e5, 1.3).Concat(Resolved(3_000, 3, 1e6, 1.3)).Concat(Resolved(3_000, 4, 6e5, 1.3));
+            var (mz, y) = Spectrum(peaks);
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - 3_000) < 1.0), Is.EqualTo(1),
+                string.Join(", ", found.Select(h => $"{h.AverageMass:F2} z{h.MinCharge}-{h.MaxCharge}")));
+            Assert.That(found, Has.Count.EqualTo(1), "nothing else: no harmonics of the clusters");
+        }
+
+        [Test]
+        public void AResolvedSeriesReportsItsAverageMassFromTheClusters()
+        {
+            // At high resolving power the strongest isotope is not the average; the cluster centre is.
+            const double mass = 20_000, sigmaMass = 3.3;
+            var peaks = Enumerable.Range(12, 17).SelectMany(z => Resolved(mass, z, 1e6 * Math.Exp(-0.5 * Math.Pow((z - 18) / 4.0, 2)), sigmaMass));
+            var (mz, y) = Spectrum(peaks.Where(p => p.Intensity > 1e3));
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - mass) < 0.5), Is.EqualTo(1),
+                string.Join(", ", found.Select(h => $"{h.AverageMass:F2} z{h.MinCharge}-{h.MaxCharge}")));
+        }
+
         [Test]
         public void UniformNoiseGivesNoSpecies()
         {

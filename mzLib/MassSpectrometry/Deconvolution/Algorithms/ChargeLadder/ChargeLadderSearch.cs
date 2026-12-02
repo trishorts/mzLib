@@ -15,14 +15,15 @@ namespace MassSpectrometry
     /// <param name="LocalDensityHalfWindow">The null's peak density at a predicted m/z is (peaks within ± this many Th + 1)
     /// over twice it, so crowded regions (the high charge states of many species) are harder to pass. CSD engine v2.</param>
     internal sealed record ChargeLadderOptions(int MinCharge, int MaxCharge, double MinMass, double MaxMass,
-        double RelativeTolerance, int MinCharges, double MaxNullProbability = 1e-6, double LocalDensityHalfWindow = 10);
+        double RelativeTolerance, int MinCharges, double MaxNullProbability = 1e-6, double LocalDensityHalfWindow = 10,
+        double IsotopeTolerancePpm = 10, int MinClusterIsotopes = 3);
 
     /// <summary>One species found as a charge series: its average mass, charge range and the peaks it explains.</summary>
     /// <param name="LogNullProbability">Natural log of the chance of so many hits in its charge range from peaks placed at
     /// random with the spectrum's density.</param>
     internal sealed record LadderHypothesis(double AverageMass, int MinCharge, int MaxCharge,
         IReadOnlyList<(int Charge, int PeakIndex)> Matches, double ExplainedIntensity, int MissingInteriorCharges, double Score,
-        double LogNullProbability);
+        double LogNullProbability, int ApexCharge = 0);
 
     /// <summary>
     /// Finds species in isotopically unresolved MS1 centroids from their charge-state series alone.
@@ -76,11 +77,14 @@ namespace MassSpectrometry
             ArgumentNullException.ThrowIfNull(intensity);
             if (mz.Length != intensity.Length) throw new ArgumentException("m/z and intensity arrays differ in length.");
             if (mz.Length == 0) return new List<LadderHypothesis>();
+            // v4: resolved isotope clusters become single, charge-certain features (see BuildFeatures).
+            var (fmz, fy, fz) = BuildFeatures(mz, intensity);
+            mz = fmz; intensity = fy;
 
             // Selection by successive subtraction: take the best-explained series, remove its fitted intensities, and score
             // the rest again on what remains. A harmonic loses because it predicts charge states that are empty; a true
             // species sharing peaks with another keeps its own once the other's share is removed.
-            var candidates = Candidates(mz, intensity);
+            var candidates = Candidates(mz, intensity, fz);
             double maxLog = Math.Log(_options.MaxNullProbability);
             var residual = (double[])intensity.Clone();
             var accepted = new List<LadderHypothesis>();
@@ -98,7 +102,7 @@ namespace MassSpectrometry
                     if (dirty[c])
                     {
                         touched[c] = new HashSet<int>();
-                        cached[c] = Refine(candidates[c], mz, residual, touched[c]);
+                        cached[c] = Refine(candidates[c], mz, residual, fz, touched[c]);
                         dirty[c] = false;
                     }
                     var h = cached[c];
@@ -135,7 +139,9 @@ namespace MassSpectrometry
             List<(LadderHypothesis Accepted, List<LadderHypothesis> Contenders)>? trace = null)
         {
             if (mz.Length == 0) return new List<LadderHypothesis>();
-            var candidates = Candidates(mz, intensity);
+            var (fmz, fy, fz) = BuildFeatures(mz, intensity);
+            mz = fmz; intensity = fy;
+            var candidates = Candidates(mz, intensity, fz);
             double maxLog = Math.Log(_options.MaxNullProbability);
             var residual = (double[])intensity.Clone();
             var accepted = new List<LadderHypothesis>();
@@ -145,7 +151,7 @@ namespace MassSpectrometry
                 var contenders = trace == null ? null : new List<LadderHypothesis>();
                 foreach (double m in candidates)
                 {
-                    var h = Refine(m, mz, residual, null);
+                    var h = Refine(m, mz, residual, fz, null);
                     if (h == null || h.LogNullProbability > maxLog || h.Score <= 0) continue;
                     if (accepted.Any(a => Math.Abs(a.AverageMass - h.AverageMass) <= _options.RelativeTolerance * a.AverageMass)) continue;
                     contenders?.Add(h);
@@ -169,7 +175,8 @@ namespace MassSpectrometry
         internal List<LadderHypothesis> Hypotheses(double[] mz, double[] intensity)
         {
             double maxLog = Math.Log(_options.MaxNullProbability);
-            return Candidates(mz, intensity).Select(m => Refine(m, mz, intensity, null)).Where(h => h != null).Select(h => h!)
+            var (fmz, fy, fz) = BuildFeatures(mz, intensity);
+            return Candidates(fmz, fy, fz).Select(m => Refine(m, fmz, fy, fz, null)).Where(h => h != null).Select(h => h!)
                 .Where(h => h.LogNullProbability <= maxLog)
                 .OrderByDescending(h => h.Score).ToList();
         }
@@ -253,7 +260,7 @@ namespace MassSpectrometry
         }
 
         /// <summary>Masses at local maxima of the charge-series vote that enough distinct charges support.</summary>
-        private List<double> Candidates(double[] mz, double[] intensity)
+        private List<double> Candidates(double[] mz, double[] intensity, int[] featureCharge)
         {
             double delta = _options.RelativeTolerance;
             double lnMin = Math.Log(_options.MinMass);
@@ -261,11 +268,15 @@ namespace MassSpectrometry
             var vote = new double[bins];
             var massVote = new double[bins]; // intensity × mass, so a candidate sits at the masses that voted, not a bin centre
             var charges = new HashSet<int>[bins];
+            var clusterCharges = new HashSet<int>[bins];
 
             for (int i = 0; i < mz.Length; i++)
             {
                 if (!(intensity[i] > 0)) continue;
-                for (int z = _options.MinCharge; z <= _options.MaxCharge; z++)
+                // A resolved isotope cluster knows its charge and votes only there (v4).
+                int zFrom = featureCharge[i] > 0 ? featureCharge[i] : _options.MinCharge;
+                int zTo = featureCharge[i] > 0 ? featureCharge[i] : _options.MaxCharge;
+                for (int z = zFrom; z <= zTo; z++)
                 {
                     double mass = z * (mz[i] - Constants.ProtonMass);
                     if (mass < _options.MinMass || mass > _options.MaxMass) continue;
@@ -273,6 +284,7 @@ namespace MassSpectrometry
                     vote[b] += intensity[i];
                     massVote[b] += intensity[i] * mass;
                     (charges[b] ??= new HashSet<int>()).Add(z);
+                    if (featureCharge[i] > 0) (clusterCharges[b] ??= new HashSet<int>()).Add(z);
                 }
             }
 
@@ -283,7 +295,8 @@ namespace MassSpectrometry
             {
                 if (!(vote[b] > 0) || vote[b] < vote[b - 1] || vote[b] <= vote[b + 1]) continue;
                 int distinct = Enumerable.Range(b - 1, 3).Where(k => charges[k] != null).SelectMany(k => charges[k]).Distinct().Count();
-                if (distinct < _options.MinCharges) continue;
+                int certain = Enumerable.Range(b - 1, 3).Where(k => clusterCharges[k] != null).SelectMany(k => clusterCharges[k]).Distinct().Count();
+                if (distinct + certain < _options.MinCharges) continue; // a charge fixed by a resolved cluster counts twice
                 double w = vote[b - 1] + vote[b] + vote[b + 1];
                 found.Add((massVote[b - 1] + massVote[b] + massVote[b + 1]) / w);
             }
@@ -293,13 +306,14 @@ namespace MassSpectrometry
         /// <summary>The series a candidate mass explains: the strongest peak near each charge state, and the refined mass.</summary>
         /// <param name="touched">When given, collects every peak any charge window looked at, so a caller can tell
         /// whether the result can change after peaks are modified.</param>
-        private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, HashSet<int>? touched)
+        private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, int[] featureCharge, HashSet<int>? touched)
         {
             List<(int Charge, int PeakIndex)> matches = new();
             for (int iteration = 0; iteration < 3; iteration++)
             {
-                matches = Match(mass, mz, intensity, touched);
-                if (matches.Count < _options.MinCharges) return null;
+                matches = Match(mass, mz, intensity, featureCharge, touched);
+                // A charge state fixed by a resolved isotope cluster counts twice toward MinCharges (v4).
+                if (matches.Count + matches.Count(m => featureCharge[m.PeakIndex] > 0) < _options.MinCharges) return null;
                 double w = matches.Sum(m => intensity[m.PeakIndex]);
                 mass = matches.Sum(m => intensity[m.PeakIndex] * m.Charge * (mz[m.PeakIndex] - Constants.ProtonMass)) / w;
             }
@@ -307,8 +321,12 @@ namespace MassSpectrometry
             int zLo = matches.Min(m => m.Charge), zHi = matches.Max(m => m.Charge);
             int missing = (zHi - zLo + 1) - matches.Count;
             double explained = matches.Sum(m => intensity[m.PeakIndex]);
-            var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0,
-                LogNullProbability(mass, zLo, zHi, matches.Count, mz));
+            // Two or more charge states fixed by resolved isotope clusters are not chance (v4).
+            double logNull = matches.Count(m => featureCharge[m.PeakIndex] > 0) >= 2
+                ? double.NegativeInfinity
+                : LogNullProbability(mass, zLo, zHi, matches.Count, mz);
+            var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0, logNull,
+                matches.MaxBy(m => intensity[m.PeakIndex]).Charge);
             return hypothesis with { Score = SmoothScore(hypothesis, intensity) };
         }
 
@@ -349,7 +367,7 @@ namespace MassSpectrometry
         /// (single missing charges allowed) that holds the most matched intensity. A real species' charge states are
         /// contiguous; matches scattered over the whole charge range are coincidences.
         /// </summary>
-        private List<(int Charge, int PeakIndex)> Match(double mass, double[] mz, double[] intensity, HashSet<int>? touched)
+        private List<(int Charge, int PeakIndex)> Match(double mass, double[] mz, double[] intensity, int[] featureCharge, HashSet<int>? touched)
         {
             var all = new List<(int Charge, int PeakIndex)>();
             for (int z = _options.MinCharge; z <= _options.MaxCharge; z++)
@@ -361,6 +379,7 @@ namespace MassSpectrometry
                 for (int i = lo; i < mz.Length && mz[i] <= target + tol; i++)
                 {
                     touched?.Add(i);
+                    if (featureCharge[i] > 0 && featureCharge[i] != z) continue; // a cluster matches only at its own charge
                     if (intensity[i] > 0 && (best < 0 || intensity[i] > intensity[best])) best = i;
                 }
                 if (best >= 0) all.Add((z, best));
@@ -376,6 +395,59 @@ namespace MassSpectrometry
                 if (sum > bestSum) { bestSum = sum; bestRun = new List<(int, int)>(run); }
             }
             return bestRun;
+        }
+
+        /// <summary>
+        /// Resolved isotope clusters become single features (CSD engine v4). Starting from the strongest unassigned peak,
+        /// for each charge z whose isotope spacing 1.00335/z exceeds three isotope tolerances, walk up and down in steps of
+        /// that spacing, taking the strongest unassigned peak within <see cref="ChargeLadderOptions.IsotopeTolerancePpm"/>.
+        /// The charge giving the most peaks wins (ties to the higher charge), and at least
+        /// <see cref="ChargeLadderOptions.MinClusterIsotopes"/> peaks make a cluster. A cluster becomes one feature at its
+        /// intensity-weighted mean m/z (the average-mass m/z when the envelope is complete) with its summed intensity and
+        /// its charge; every other peak passes through with charge 0 (unknown). Features are sorted by m/z.
+        /// </summary>
+        private (double[] Mz, double[] Intensity, int[] Charge) BuildFeatures(double[] mz, double[] intensity)
+        {
+            const double spacing = 1.00335483507;
+            int n = mz.Length;
+            var assigned = new bool[n];
+            var features = new List<(double Mz, double Y, int Z)>();
+            foreach (int i in Enumerable.Range(0, n).OrderByDescending(k => intensity[k]))
+            {
+                if (assigned[i] || !(intensity[i] > 0)) continue;
+                double tol = _options.IsotopeTolerancePpm * 1e-6 * mz[i];
+                List<int>? best = null;
+                int bestZ = 0;
+                for (int z = _options.MaxCharge; z >= _options.MinCharge; z--)
+                {
+                    double d = spacing / z;
+                    if (d < 3 * tol) continue; // isotopes this close cannot be told apart at this tolerance
+                    var members = new List<int> { i };
+                    foreach (int dir in new[] { 1, -1 })
+                        for (int k = 1; ; k++)
+                        {
+                            double target = mz[i] + dir * k * d;
+                            int lo = LowerBound(mz, target - tol), pick = -1;
+                            for (int j = lo; j < n && mz[j] <= target + tol; j++)
+                                if (!assigned[j] && j != i && intensity[j] > 0 && (pick < 0 || intensity[j] > intensity[pick])) pick = j;
+                            if (pick < 0) break;
+                            members.Add(pick);
+                        }
+                    if (members.Count >= _options.MinClusterIsotopes && (best == null || members.Count > best.Count))
+                    {
+                        best = members;
+                        bestZ = z;
+                    }
+                }
+                if (best == null) continue;
+                foreach (int j in best) assigned[j] = true;
+                double w = best.Sum(j => intensity[j]);
+                features.Add((best.Sum(j => intensity[j] * mz[j]) / w, w, bestZ));
+            }
+            for (int i = 0; i < n; i++)
+                if (!assigned[i] && intensity[i] > 0) features.Add((mz[i], intensity[i], 0));
+            features.Sort((a, b) => a.Mz.CompareTo(b.Mz));
+            return (features.Select(f => f.Mz).ToArray(), features.Select(f => f.Y).ToArray(), features.Select(f => f.Z).ToArray());
         }
 
         private static int LowerBound(double[] values, double target)
