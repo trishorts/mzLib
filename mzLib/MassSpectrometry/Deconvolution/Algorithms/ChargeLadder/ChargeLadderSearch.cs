@@ -102,7 +102,7 @@ namespace MassSpectrometry
                     if (dirty[c])
                     {
                         touched[c] = new HashSet<int>();
-                        cached[c] = Refine(candidates[c], mz, residual, fz, touched[c]);
+                        cached[c] = Refine(candidates[c], mz, residual, intensity, fz, touched[c]);
                         dirty[c] = false;
                     }
                     var h = cached[c];
@@ -141,7 +141,7 @@ namespace MassSpectrometry
                 var contenders = trace == null ? null : new List<LadderHypothesis>();
                 foreach (double m in candidates)
                 {
-                    var h = Refine(m, mz, residual, fz, null);
+                    var h = Refine(m, mz, residual, intensity, fz, null);
                     if (h == null || h.LogNullProbability > maxLog || h.Score <= 0) continue;
                     if (accepted.Any(a => Math.Abs(a.AverageMass - h.AverageMass) <= _options.RelativeTolerance * a.AverageMass)) continue;
                     contenders?.Add(h);
@@ -202,7 +202,7 @@ namespace MassSpectrometry
         {
             double maxLog = Math.Log(_options.MaxNullProbability);
             var (fmz, fy, fz) = BuildFeatures(mz, intensity);
-            return Candidates(fmz, fy, fz).Select(m => Refine(m, fmz, fy, fz, null)).Where(h => h != null).Select(h => h!)
+            return Candidates(fmz, fy, fz).Select(m => Refine(m, fmz, fy, fy, fz, null)).Where(h => h != null).Select(h => h!)
                 .Where(h => h.LogNullProbability <= maxLog)
                 .OrderByDescending(h => h.Score).ToList();
         }
@@ -332,7 +332,9 @@ namespace MassSpectrometry
         /// <summary>The series a candidate mass explains: the strongest peak near each charge state, and the refined mass.</summary>
         /// <param name="touched">When given, collects every peak any charge window looked at, so a caller can tell
         /// whether the result can change after peaks are modified.</param>
-        private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, int[] featureCharge, HashSet<int>? touched)
+        /// <param name="spectrum">The unsubtracted intensities: the null probability's neighbourhood is read from them, so it
+        /// does not change as other species are subtracted and the refinement cache stays exact.</param>
+        private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, double[] spectrum, int[] featureCharge, HashSet<int>? touched)
         {
             List<(int Charge, int PeakIndex)> matches = new();
             for (int iteration = 0; iteration < 3; iteration++)
@@ -350,37 +352,68 @@ namespace MassSpectrometry
             // Two or more charge states fixed by resolved isotope clusters are not chance (v4).
             double logNull = matches.Count(m => featureCharge[m.PeakIndex] > 0) >= 2
                 ? double.NegativeInfinity
-                : LogNullProbability(mass, zLo, zHi, matches.Count, mz);
+                : LogNullProbability(mass, zLo, zHi, matches.Select(m => intensity[m.PeakIndex]).ToList(), mz, spectrum);
             var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0, logNull,
                 matches.MaxBy(m => intensity[m.PeakIndex]).Charge);
             return hypothesis with { Score = SmoothScore(hypothesis, intensity) };
         }
 
         /// <summary>
-        /// ln P(at least k hits among the L = zHi − zLo + 1 charge windows) if peaks were scattered at random with the local
-        /// density: each window of width 2·tolerance·(m/z) holds a peak with probability 1 − exp(−ρ·width), where ρ is the
-        /// peak density within ± <see cref="ChargeLadderOptions.LocalDensityHalfWindow"/> Th of the window (plus one peak, so
-        /// an empty neighbourhood is not taken as zero density); the mean of those probabilities over the run is the binomial p.
+        /// ln P that peaks scattered at random would give the series' hits. For a threshold T, a charge window of width
+        /// 2·tolerance·(m/z) holds a peak at least as intense as T with probability 1 − exp(−ρ_T·width), where ρ_T is the
+        /// density of peaks of intensity ≥ T within ± <see cref="ChargeLadderOptions.LocalDensityHalfWindow"/> Th, the
+        /// series' own isotope envelope excluded (plus one peak, so an empty neighbourhood is not taken as zero density).
+        /// The mean of those probabilities over the L = zHi − zLo + 1 windows is the binomial p, and the upper tail at
+        /// k_T = the number of matched peaks ≥ T is the probability. T runs over the matched intensities; the smallest
+        /// probability is kept, times the number of thresholds tried (Bonferroni). At T = the weakest match every
+        /// neighbour of that intensity counts, as in v3; a series far above its neighbours is no longer taken for chance
+        /// because weak peaks crowd it (CSD engine v7).
         /// </summary>
-        private double LogNullProbability(double mass, int zLo, int zHi, int k, double[] mz)
+        private double LogNullProbability(double mass, int zLo, int zHi, IReadOnlyList<double> matchedIntensities, double[] mz, double[] intensity)
         {
             int n = zHi - zLo + 1;
             double halfWindow = _options.LocalDensityHalfWindow;
             // v3: the series' own isotope envelope (±3σ of the averagine mass spread, σ ≈ 0.0232·√M Da, at that charge) is
             // not crowding; only the rest of the neighbourhood is counted.
             double ownMass = 3 * 0.0232 * Math.Sqrt(mass);
-            double p = 0;
+            var neighbours = new List<double[]>(n); // per window: neighbour intensities, ascending
+            var widths = new double[n];
+            var spans = new double[n];
             for (int z = zLo; z <= zHi; z++)
             {
                 double target = mass / z + Constants.ProtonMass;
                 double own = Math.Min(halfWindow * 0.9, ownMass / z + _options.RelativeTolerance * target);
-                int count = (LowerBound(mz, target - own) - LowerBound(mz, target - halfWindow))
-                          + (LowerBound(mz, target + halfWindow) - LowerBound(mz, target + own));
-                double density = (count + 1) / (2 * (halfWindow - own));
-                p += 1 - Math.Exp(-density * 2 * _options.RelativeTolerance * target);
+                var near = new List<double>();
+                for (int i = LowerBound(mz, target - halfWindow); i < mz.Length && mz[i] < target + halfWindow; i++)
+                    if (Math.Abs(mz[i] - target) >= own && intensity[i] > 0) near.Add(intensity[i]);
+                near.Sort();
+                neighbours.Add(near.ToArray());
+                widths[z - zLo] = 2 * _options.RelativeTolerance * target;
+                spans[z - zLo] = 2 * (halfWindow - own);
             }
-            p = Math.Clamp(p / n, 1e-12, 1 - 1e-12);
-            // log-sum-exp over the upper tail, so tiny probabilities keep their precision
+
+            var thresholds = matchedIntensities.Where(v => v > 0).Distinct().OrderBy(v => v).ToList();
+            if (thresholds.Count == 0) return 0;
+            double best = 0;
+            foreach (double t in thresholds)
+            {
+                int k = matchedIntensities.Count(v => v >= t);
+                double p = 0;
+                for (int w = 0; w < n; w++)
+                {
+                    var near = neighbours[w];
+                    int atLeast = near.Length - LowerBound(near, t);
+                    p += 1 - Math.Exp(-(atLeast + 1) / spans[w] * widths[w]);
+                }
+                p = Math.Clamp(p / n, 1e-12, 1 - 1e-12);
+                best = Math.Min(best, UpperTailLn(p, n, k));
+            }
+            return Math.Min(0, best + Math.Log(thresholds.Count));
+        }
+
+        /// <summary>ln P(X ≥ k) for X ~ Binomial(n, p), by log-sum-exp so tiny probabilities keep their precision.</summary>
+        private static double UpperTailLn(double p, int n, int k)
+        {
             double max = double.NegativeInfinity;
             var terms = new double[n - k + 1];
             for (int j = k; j <= n; j++) { terms[j - k] = MathNet.Numerics.Distributions.Binomial.PMFLn(p, n, j); max = Math.Max(max, terms[j - k]); }

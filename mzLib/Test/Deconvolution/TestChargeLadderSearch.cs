@@ -280,6 +280,29 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ASeriesFarAboveWeakNeighboursIsNotChance()
+        {
+            // As IGF-I (9.1 kDa) in a Pierce standard run (MSV000084001 FD2, scan 546): each charge state stands 10–60 times
+            // above about twenty weak peaks within ± 10 Th (adducts, noise). v2–v6 counted every neighbour as crowding, so
+            // nine matched charge states looked like chance (ln P ≈ −6) and the species was lost. CSD engine v7: the null asks
+            // how often a window holds a peak as intense as the matched ones.
+            const double mass = 9_110;
+            var rng = new Random(7);
+            var series = Series(mass, 8, 2.2, 1.8e6, 4, 12);
+            var weak = series.SelectMany(p => Enumerable.Range(0, 20).Select(_ =>
+            {
+                double offset = (1 + 9 * rng.NextDouble()) * (rng.Next(2) == 0 ? -1 : 1);
+                return (p.Mz + offset, 3e4 + 1.3e5 * rng.NextDouble());
+            }));
+            var (mz, y) = Spectrum(series.Concat(weak));
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - mass) < 1.0), Is.EqualTo(1),
+                string.Join(", ", found.Select(h => $"{h.AverageMass:F2} z{h.MinCharge}-{h.MaxCharge}")));
+        }
+
+        [Test]
         public void DenseRandomPeaksDoNotFormChargeCertainClusters()
         {
             // At high resolving power spectra are dense. Three random peaks a spacing 1.00335/z apart within 10 ppm are then
