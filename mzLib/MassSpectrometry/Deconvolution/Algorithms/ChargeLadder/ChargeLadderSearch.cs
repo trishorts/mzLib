@@ -87,6 +87,7 @@ namespace MassSpectrometry
             var candidates = Candidates(mz, intensity, fz);
             double maxLog = Math.Log(_options.MaxNullProbability);
             var residual = (double[])intensity.Clone();
+            var claimed = new bool[mz.Length];
             var accepted = new List<LadderHypothesis>();
 
             // Each candidate's refinement depends only on the peaks its charge windows looked at, so it is recomputed only
@@ -102,7 +103,7 @@ namespace MassSpectrometry
                     if (dirty[c])
                     {
                         touched[c] = new HashSet<int>();
-                        cached[c] = Refine(candidates[c], mz, residual, intensity, fz, touched[c]);
+                        cached[c] = Refine(candidates[c], mz, residual, intensity, fz, claimed, touched[c]);
                         dirty[c] = false;
                     }
                     var h = cached[c];
@@ -112,7 +113,7 @@ namespace MassSpectrometry
                 }
                 if (best == null) break;
                 accepted.Add(best);
-                var changed = Subtract(best, mz, intensity, residual, fz);
+                var changed = Subtract(best, mz, intensity, residual, fz, claimed);
                 for (int c = 0; c < candidates.Count; c++)
                     if (!dirty[c] && touched[c] != null && touched[c].Overlaps(changed)) dirty[c] = true;
             }
@@ -134,6 +135,7 @@ namespace MassSpectrometry
             var candidates = Candidates(mz, intensity, fz);
             double maxLog = Math.Log(_options.MaxNullProbability);
             var residual = (double[])intensity.Clone();
+            var claimed = new bool[mz.Length];
             var accepted = new List<LadderHypothesis>();
             for (int round = 0; round < MaxSpecies; round++)
             {
@@ -141,7 +143,7 @@ namespace MassSpectrometry
                 var contenders = trace == null ? null : new List<LadderHypothesis>();
                 foreach (double m in candidates)
                 {
-                    var h = Refine(m, mz, residual, intensity, fz, null);
+                    var h = Refine(m, mz, residual, intensity, fz, claimed, null);
                     if (h == null || h.LogNullProbability > maxLog || h.Score <= 0) continue;
                     if (accepted.Any(a => Math.Abs(a.AverageMass - h.AverageMass) <= _options.RelativeTolerance * a.AverageMass)) continue;
                     contenders?.Add(h);
@@ -150,7 +152,7 @@ namespace MassSpectrometry
                 if (best == null) break;
                 accepted.Add(best);
                 trace?.Add((best, contenders!.OrderByDescending(c => c.Score).Take(6).ToList()));
-                Subtract(best, mz, intensity, residual, fz);
+                Subtract(best, mz, intensity, residual, fz, claimed);
             }
             return accepted;
         }
@@ -162,15 +164,17 @@ namespace MassSpectrometry
         /// isotope envelope at that charge (± 3σ of the averagine mass spread, σ ≈ 0.0232·√M Da, divided by z). That is the
         /// rest of a resolved charge state, which would otherwise build harmonic series (CSD engine v6); in unresolved data
         /// the comb is the matched peak alone, so other species' peaks nearby are untouched. A peak left with under a
-        /// twentieth of its original intensity is spent. Returns the peaks that changed.
+        /// twentieth of its original intensity is spent. Every peak it touches is marked claimed (v8). Returns the peaks that
+        /// changed, claimed ones included.
         /// </summary>
-        private static HashSet<int> Subtract(LadderHypothesis h, double[] mz, double[] intensity, double[] residual, int[] featureCharge)
+        private static HashSet<int> Subtract(LadderHypothesis h, double[] mz, double[] intensity, double[] residual, int[] featureCharge, bool[] claimed)
         {
             var fit = Fit(h, residual);
             var changed = new HashSet<int>();
             double ownMass = 3 * 0.0232 * Math.Sqrt(h.AverageMass);
             void Reduce(int j, double keep)
             {
+                if (!claimed[j]) { claimed[j] = true; changed.Add(j); }
                 double before = residual[j];
                 residual[j] = Math.Max(0, residual[j] * keep);
                 if (residual[j] < 0.05 * intensity[j]) residual[j] = 0;
@@ -197,12 +201,36 @@ namespace MassSpectrometry
             return changed;
         }
 
+        /// <summary>
+        /// Diagnostics: the refinement of one candidate mass on the unsubtracted spectrum, with each match's charge, m/z,
+        /// observed and own (neighbour-capped) intensity, and the smooth fit; or why there is none.
+        /// </summary>
+        internal string Explain(double mass, double[] mz, double[] intensity)
+        {
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            var (fmz, fy, fz) = BuildFeatures(mz, intensity);
+            var h = Refine(mass, fmz, fy, fy, fz, null, null);
+            if (h == null) return $"{mass.ToString("F2", inv)}: no hypothesis ({Match(mass, fmz, fy, fz, null).Count} contiguous matches)";
+            var own = OwnIntensities(h, fy);
+            var c = SmoothCoefficients(own);
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine($"{h.AverageMass.ToString("F2", inv)} z{h.MinCharge}-{h.MaxCharge} n={h.Matches.Count} score={h.Score.ToString("G4", inv)} " +
+                          $"lnP0={h.LogNullProbability.ToString("F1", inv)} fit={(c == null ? "none (not concave)" : "concave")}");
+            foreach (var (z, i) in h.Matches)
+            {
+                double f = c == null ? double.NaN : Math.Exp(c.Value.A + c.Value.B * z + c.Value.C * z * z);
+                sb.AppendLine($"  z{z} mz={fmz[i].ToString("F4", inv)} obs={fy[i].ToString("G4", inv)} own={own[z].ToString("G4", inv)} " +
+                              $"fit={f.ToString("G4", inv)}{(fz[i] > 0 ? $" cluster z{fz[i]}" : "")}");
+            }
+            return sb.ToString();
+        }
+
         /// <summary>Every refined, significant hypothesis on the unsubtracted spectrum, best first (diagnostics and tests).</summary>
         internal List<LadderHypothesis> Hypotheses(double[] mz, double[] intensity)
         {
             double maxLog = Math.Log(_options.MaxNullProbability);
             var (fmz, fy, fz) = BuildFeatures(mz, intensity);
-            return Candidates(fmz, fy, fz).Select(m => Refine(m, fmz, fy, fy, fz, null)).Where(h => h != null).Select(h => h!)
+            return Candidates(fmz, fy, fz).Select(m => Refine(m, fmz, fy, fy, fz, null, null)).Where(h => h != null).Select(h => h!)
                 .Where(h => h.LogNullProbability <= maxLog)
                 .OrderByDescending(h => h.Score).ToList();
         }
@@ -247,37 +275,59 @@ namespace MassSpectrometry
         private static (double A, double B, double C)? SmoothCoefficients(Dictionary<int, double> own)
         {
             if (own.Count < 3) return null;
-            // Normal equations for ln y = a + b z + c z², weighted by y.
+            // Normal equations for ln y = a + b u + c u², weighted by y, in centred and scaled charge u = (z − z̄)/s, solved
+            // by Cramer's rule, then mapped back to z. v8: the curvature's cofactor was wrong before (s3·t0 for s2·t1), and
+            // raw z (z⁴ ~ 10⁸) was poorly conditioned.
+            var points = own.Where(p => p.Value > 0).Select(p => (Z: (double)p.Key, Y: p.Value)).ToList();
+            if (points.Count < 3) return null;
+            double wSum = points.Sum(p => p.Y);
+            double zc = points.Sum(p => p.Y * p.Z) / wSum;
+            double scale = Math.Max(1, Math.Sqrt(points.Sum(p => p.Y * (p.Z - zc) * (p.Z - zc)) / wSum));
             double s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, t0 = 0, t1 = 0, t2 = 0;
-            foreach (var (z, y) in own)
+            foreach (var (z, y) in points)
             {
-                if (!(y > 0)) continue;
-                double w = y, l = Math.Log(y), zz = z;
-                s0 += w; s1 += w * zz; s2 += w * zz * zz; s3 += w * zz * zz * zz; s4 += w * zz * zz * zz * zz;
-                t0 += w * l; t1 += w * zz * l; t2 += w * zz * zz * l;
+                double w = y, l = Math.Log(y), u = (z - zc) / scale;
+                s0 += w; s1 += w * u; s2 += w * u * u; s3 += w * u * u * u; s4 += w * u * u * u * u;
+                t0 += w * l; t1 += w * u * l; t2 += w * u * u * l;
             }
             double det = s0 * (s2 * s4 - s3 * s3) - s1 * (s1 * s4 - s3 * s2) + s2 * (s1 * s3 - s2 * s2);
-            if (!(Math.Abs(det) > 1e-300)) return null;
+            if (!(Math.Abs(det) > 1e-12 * s0 * s0 * s0)) return null;
             double a = (t0 * (s2 * s4 - s3 * s3) - s1 * (t1 * s4 - s3 * t2) + s2 * (t1 * s3 - s2 * t2)) / det;
             double b = (s0 * (t1 * s4 - t2 * s3) - t0 * (s1 * s4 - s3 * s2) + s2 * (s1 * t2 - t1 * s2)) / det;
-            double cc = (s0 * (s2 * t2 - s3 * t1) - s1 * (s1 * t2 - s3 * t0) + t0 * (s1 * s3 - s2 * s2)) / det;
-            return cc < 0 ? (a, b, cc) : null;
+            double c = (s0 * (s2 * t2 - s3 * t1) - s1 * (s1 * t2 - s2 * t1) + t0 * (s1 * s3 - s2 * s2)) / det;
+            if (!(c < 0)) return null;
+            // ln y = a + b (z − zc)/s + c (z − zc)²/s² = A + B z + C z²
+            double cz = c / (scale * scale), bz = b / scale;
+            return (a - bz * zc + cz * zc * zc, bz - 2 * cz * zc, cz);
         }
 
         /// <summary>
         /// The score of a series: Σ over its charge range of 2·min(observed, fitted) − fitted. A charge state the smooth
         /// distribution predicts but the spectrum lacks counts against the series by its predicted intensity, so a
         /// harmonic (2M predicting empty odd charges) scores low. Without a peaked fit, explained × fraction present.
+        /// An unmatched charge whose window holds a peak an accepted species claimed is skipped: that species took the
+        /// signal there, so the window says nothing about this one (v8; a true 2M's even charges, taken by M).
         /// </summary>
-        private static double SmoothScore(LadderHypothesis h, double[] intensity)
+        private double SmoothScore(LadderHypothesis h, double[] mz, double[] intensity, bool[]? claimed)
         {
             var observed = OwnIntensities(h, intensity);
             var c = SmoothCoefficients(observed);
+            int informative = h.MaxCharge - h.MinCharge + 1;
+            var masked = new HashSet<int>();
+            if (claimed != null)
+                for (int z = h.MinCharge; z <= h.MaxCharge; z++)
+                {
+                    if (observed.ContainsKey(z)) continue;
+                    double target = h.AverageMass / z + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
+                    for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
+                        if (claimed[i]) { masked.Add(z); break; }
+                }
             if (c == null)
-                return observed.Values.Sum() * h.Matches.Count / (h.MaxCharge - h.MinCharge + 1);
+                return observed.Values.Sum() * h.Matches.Count / (informative - masked.Count);
             double score = 0;
             for (int z = h.MinCharge; z <= h.MaxCharge; z++)
             {
+                if (masked.Contains(z)) continue;
                 double f = Math.Exp(c.Value.A + c.Value.B * z + c.Value.C * z * z);
                 double o = observed.TryGetValue(z, out var v) ? v : 0;
                 score += 2 * Math.Min(o, f) - f;
@@ -334,7 +384,10 @@ namespace MassSpectrometry
         /// whether the result can change after peaks are modified.</param>
         /// <param name="spectrum">The unsubtracted intensities: the null probability's neighbourhood is read from them, so it
         /// does not change as other species are subtracted and the refinement cache stays exact.</param>
-        private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, double[] spectrum, int[] featureCharge, HashSet<int>? touched)
+        /// <param name="claimed">Peaks accepted species have claimed (null: none). A hypothesis needs MinCharges matches
+        /// outside them (v8), so the leftovers of a claimed series do not become its harmonic.</param>
+        private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, double[] spectrum, int[] featureCharge,
+            bool[]? claimed, HashSet<int>? touched)
         {
             List<(int Charge, int PeakIndex)> matches = new();
             for (int iteration = 0; iteration < 3; iteration++)
@@ -346,6 +399,12 @@ namespace MassSpectrometry
                 mass = matches.Sum(m => intensity[m.PeakIndex] * m.Charge * (mz[m.PeakIndex] - Constants.ProtonMass)) / w;
             }
 
+            if (claimed != null)
+            {
+                var own = matches.Where(m => !claimed[m.PeakIndex]).ToList();
+                if (own.Count + own.Count(m => featureCharge[m.PeakIndex] > 0) < _options.MinCharges) return null;
+            }
+
             int zLo = matches.Min(m => m.Charge), zHi = matches.Max(m => m.Charge);
             int missing = (zHi - zLo + 1) - matches.Count;
             double explained = matches.Sum(m => intensity[m.PeakIndex]);
@@ -355,7 +414,7 @@ namespace MassSpectrometry
                 : LogNullProbability(mass, zLo, zHi, matches.Select(m => intensity[m.PeakIndex]).ToList(), mz, spectrum);
             var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0, logNull,
                 matches.MaxBy(m => intensity[m.PeakIndex]).Charge);
-            return hypothesis with { Score = SmoothScore(hypothesis, intensity) };
+            return hypothesis with { Score = SmoothScore(hypothesis, mz, intensity, claimed) };
         }
 
         /// <summary>

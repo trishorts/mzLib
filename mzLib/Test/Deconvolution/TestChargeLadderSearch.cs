@@ -66,6 +66,27 @@ namespace Test.Deconvolution
             TestContext.WriteLine("found: " + string.Join(", ", search.Find(mz, y).Select(h => h.AverageMass.ToString("F2"))));
         }
 
+        [Test, Explicit("diagnostic")]
+        public void Diagnostic_ProportionalDoubleTrace()
+        {
+            const double m = 31_220.705;
+            var rng = new Random(20261201);
+            var noise = Enumerable.Range(0, 450).Select(_ => (500 + 2500 * rng.NextDouble(), 5e3 * Math.Exp(0.7 * (rng.NextDouble() * 2 - 1))));
+            var peaks = Series(m, 34.07, 9.12, 1e6, 11, 62).Concat(Series(2 * m, 46.53, 12.46, 3.66e5, 21, 124))
+                .Concat(Series(49_256.5, 39.6, 10.6, 1.4e6, 17, 98))
+                .GroupBy(p => Math.Round(p.Mz, 6)).Select(g => (g.Key, g.Sum(p => p.Intensity)))
+                .Concat(noise);
+            var (mz, y) = Spectrum(peaks);
+            var search = new ChargeLadderSearch(Options());
+            TestContext.WriteLine(search.Explain(2 * m, mz, y).Split('\n')[0]);
+            TestContext.WriteLine(search.Explain(m, mz, y).Split('\n')[0]);
+            var trace = new List<(LadderHypothesis Accepted, List<LadderHypothesis> Contenders)>();
+            search.FindWithoutCache(mz, y, trace);
+            foreach (var (a, c) in trace)
+                TestContext.WriteLine($"accepted {a.AverageMass:F1} z{a.MinCharge}-{a.MaxCharge} s={a.Score:G3} | " +
+                    string.Join(" | ", c.Skip(1).Select(h => $"{h.AverageMass:F1} z{h.MinCharge}-{h.MaxCharge} n{h.Matches.Count} s={h.Score:G3}")));
+        }
+
         [Test]
         public void HarmonicsOfALoneSeriesAreNotReported()
         {
@@ -300,6 +321,38 @@ namespace Test.Deconvolution
 
             Assert.That(found.Count(h => Math.Abs(h.AverageMass - mass) < 1.0), Is.EqualTo(1),
                 string.Join(", ", found.Select(h => $"{h.AverageMass:F2} z{h.MinCharge}-{h.MaxCharge}")));
+        }
+
+        [Test]
+        public void AWideGaussianChargeSeriesIsFittedAsPeaked()
+        {
+            // A large protein's series spans ~100 charges. Its ln intensity is exactly quadratic in z, so the smooth fit must
+            // come out concave. Solving the normal equations of (1, z, z²) with z uncentred (z⁴ ~ 10⁸) lost the curvature's
+            // sign (T-sim R17500_R3b_single_high scan 5: 57,840 Da, z 20–115, "not concave"), and the fallback score let
+            // the species' half outrank it. CSD engine v8: the fit is solved in centred, scaled z.
+            var (mz, y) = Spectrum(Series(57_840, 58, 18, 4.6e5, 20, 115));
+            var options = Options() with { MaxCharge = 150 };
+
+            string explained = new ChargeLadderSearch(options).Explain(57_840, mz, y);
+
+            Assert.That(explained, Does.Contain("fit=concave"), explained.Split('\n')[0]);
+        }
+
+        [Test]
+        public void AWeakLargeSpeciesBesideAStrongOneIsNotReplacedByItsHalf()
+        {
+            // T-sim R17500_R3b_single_high scan 5: 64,438.5 Da strong, 57,840 Da weak (its elution starting); v6 reported the
+            // strong species and 28,920 Da (the weak one's half), never the weak species itself.
+            var peaks = Series(64_438.5, 51.4, 15, 1.3e7, 22, 129).Concat(Series(57_840, 58, 18, 4.6e5, 20, 115))
+                .GroupBy(p => Math.Round(p.Mz, 6)).Select(g => (g.Key, g.Sum(p => p.Intensity)));
+            var (mz, y) = Spectrum(peaks);
+            var options = Options() with { MaxCharge = 150 };
+
+            var found = new ChargeLadderSearch(options).Find(mz, y);
+            string list = string.Join(", ", found.Select(h => $"{h.AverageMass:F1} z{h.MinCharge}-{h.MaxCharge}"));
+
+            Assert.That(found.Any(h => Math.Abs(h.AverageMass - 57_840) < 2), Is.True, list);
+            Assert.That(found.Any(h => Math.Abs(h.AverageMass - 28_920) < 2), Is.False, list);
         }
 
         [Test]
