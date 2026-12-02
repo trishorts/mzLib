@@ -11,9 +11,11 @@ namespace MassSpectrometry
     /// Unresolved charge-state apexes scatter by about 1–17 Da per charge state at 20–50 kDa (CSD A2), a few hundred ppm.</param>
     /// <param name="MinCharges">A species needs peaks at this many distinct charge states.</param>
     /// <param name="MaxNullProbability">A series is kept only if this many or more hits, within its charge range, are this
-    /// unlikely by chance given the spectrum's peak density (binomial tail).</param>
+    /// unlikely by chance given the peak density around its charge states (binomial tail).</param>
+    /// <param name="LocalDensityHalfWindow">The null's peak density at a predicted m/z is (peaks within ± this many Th + 1)
+    /// over twice it, so crowded regions (the high charge states of many species) are harder to pass. CSD engine v2.</param>
     internal sealed record ChargeLadderOptions(int MinCharge, int MaxCharge, double MinMass, double MaxMass,
-        double RelativeTolerance, int MinCharges, double MaxNullProbability = 1e-6);
+        double RelativeTolerance, int MinCharges, double MaxNullProbability = 1e-6, double LocalDensityHalfWindow = 10);
 
     /// <summary>One species found as a charge series: its average mass, charge range and the peaks it explains.</summary>
     /// <param name="LogNullProbability">Natural log of the chance of so many hits in its charge range from peaks placed at
@@ -49,7 +51,7 @@ namespace MassSpectrometry
     /// </para>
     /// <para>
     /// 5. <b>Significance.</b> A series needs at least <see cref="ChargeLadderOptions.MinCharges"/> charge states and a
-    /// binomial null probability (hits in its charge range from peaks scattered at the spectrum's density) below
+    /// binomial null probability (hits in its charge range from peaks scattered at the local peak density, v2) below
     /// <see cref="ChargeLadderOptions.MaxNullProbability"/>.
     /// </para>
     /// </remarks>
@@ -79,7 +81,6 @@ namespace MassSpectrometry
             // the rest again on what remains. A harmonic loses because it predicts charge states that are empty; a true
             // species sharing peaks with another keeps its own once the other's share is removed.
             var candidates = Candidates(mz, intensity);
-            double density = PeakDensity(mz, intensity);
             double maxLog = Math.Log(_options.MaxNullProbability);
             var residual = (double[])intensity.Clone();
             var accepted = new List<LadderHypothesis>();
@@ -97,7 +98,7 @@ namespace MassSpectrometry
                     if (dirty[c])
                     {
                         touched[c] = new HashSet<int>();
-                        cached[c] = Refine(candidates[c], mz, residual, density, touched[c]);
+                        cached[c] = Refine(candidates[c], mz, residual, touched[c]);
                         dirty[c] = false;
                     }
                     var h = cached[c];
@@ -135,7 +136,6 @@ namespace MassSpectrometry
         {
             if (mz.Length == 0) return new List<LadderHypothesis>();
             var candidates = Candidates(mz, intensity);
-            double density = PeakDensity(mz, intensity);
             double maxLog = Math.Log(_options.MaxNullProbability);
             var residual = (double[])intensity.Clone();
             var accepted = new List<LadderHypothesis>();
@@ -145,7 +145,7 @@ namespace MassSpectrometry
                 var contenders = trace == null ? null : new List<LadderHypothesis>();
                 foreach (double m in candidates)
                 {
-                    var h = Refine(m, mz, residual, density, null);
+                    var h = Refine(m, mz, residual, null);
                     if (h == null || h.LogNullProbability > maxLog || h.Score <= 0) continue;
                     if (accepted.Any(a => Math.Abs(a.AverageMass - h.AverageMass) <= _options.RelativeTolerance * a.AverageMass)) continue;
                     contenders?.Add(h);
@@ -168,9 +168,8 @@ namespace MassSpectrometry
         /// <summary>Every refined, significant hypothesis on the unsubtracted spectrum, best first (diagnostics and tests).</summary>
         internal List<LadderHypothesis> Hypotheses(double[] mz, double[] intensity)
         {
-            double density = PeakDensity(mz, intensity);
             double maxLog = Math.Log(_options.MaxNullProbability);
-            return Candidates(mz, intensity).Select(m => Refine(m, mz, intensity, density, null)).Where(h => h != null).Select(h => h!)
+            return Candidates(mz, intensity).Select(m => Refine(m, mz, intensity, null)).Where(h => h != null).Select(h => h!)
                 .Where(h => h.LogNullProbability <= maxLog)
                 .OrderByDescending(h => h.Score).ToList();
         }
@@ -253,14 +252,6 @@ namespace MassSpectrometry
             return score;
         }
 
-        /// <summary>Peaks per Th over the spectrum's span.</summary>
-        private static double PeakDensity(double[] mz, double[] intensity)
-        {
-            int n = intensity.Count(v => v > 0);
-            double span = mz[^1] - mz[0];
-            return n > 1 && span > 0 ? n / span : 0;
-        }
-
         /// <summary>Masses at local maxima of the charge-series vote that enough distinct charges support.</summary>
         private List<double> Candidates(double[] mz, double[] intensity)
         {
@@ -302,7 +293,7 @@ namespace MassSpectrometry
         /// <summary>The series a candidate mass explains: the strongest peak near each charge state, and the refined mass.</summary>
         /// <param name="touched">When given, collects every peak any charge window looked at, so a caller can tell
         /// whether the result can change after peaks are modified.</param>
-        private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, double density, HashSet<int>? touched)
+        private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, HashSet<int>? touched)
         {
             List<(int Charge, int PeakIndex)> matches = new();
             for (int iteration = 0; iteration < 3; iteration++)
@@ -317,22 +308,26 @@ namespace MassSpectrometry
             int missing = (zHi - zLo + 1) - matches.Count;
             double explained = matches.Sum(m => intensity[m.PeakIndex]);
             var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0,
-                LogNullProbability(mass, zLo, zHi, matches.Count, density));
+                LogNullProbability(mass, zLo, zHi, matches.Count, mz));
             return hypothesis with { Score = SmoothScore(hypothesis, intensity) };
         }
 
         /// <summary>
-        /// ln P(at least k hits among the L = zHi − zLo + 1 charge windows) if peaks were scattered at random with the given
-        /// density: each window of width 2·tolerance·(m/z) holds a peak with probability 1 − exp(−density·width); the mean
-        /// of those probabilities over the run is the binomial p.
+        /// ln P(at least k hits among the L = zHi − zLo + 1 charge windows) if peaks were scattered at random with the local
+        /// density: each window of width 2·tolerance·(m/z) holds a peak with probability 1 − exp(−ρ·width), where ρ is the
+        /// peak density within ± <see cref="ChargeLadderOptions.LocalDensityHalfWindow"/> Th of the window (plus one peak, so
+        /// an empty neighbourhood is not taken as zero density); the mean of those probabilities over the run is the binomial p.
         /// </summary>
-        private double LogNullProbability(double mass, int zLo, int zHi, int k, double density)
+        private double LogNullProbability(double mass, int zLo, int zHi, int k, double[] mz)
         {
             int n = zHi - zLo + 1;
+            double halfWindow = _options.LocalDensityHalfWindow;
             double p = 0;
             for (int z = zLo; z <= zHi; z++)
             {
                 double target = mass / z + Constants.ProtonMass;
+                int count = LowerBound(mz, target + halfWindow) - LowerBound(mz, target - halfWindow);
+                double density = (count + 1) / (2 * halfWindow);
                 p += 1 - Math.Exp(-density * 2 * _options.RelativeTolerance * target);
             }
             p = Math.Clamp(p / n, 1e-12, 1 - 1e-12);

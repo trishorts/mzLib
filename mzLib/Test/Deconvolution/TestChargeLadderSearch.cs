@@ -181,6 +181,25 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ACrowdedRegionDoesNotMakeChanceSeries()
+        {
+            // High charge states of many species crowd the low-m/z end. With one spectrum-wide peak density the binomial
+            // null under-rates how easily a run of charges hits peaks there, and chance series pass (T-sim
+            // R17500_R3b_mix_high scan 16: a 10-charge "harmonic" at z 44–53, beyond its parent's charge range). CSD
+            // engine v2: the null uses the peak density around each predicted m/z.
+            var rng = new Random(11);
+            var crowd = Enumerable.Range(0, 600).Select(_ => (500 + 200 * rng.NextDouble(), 1e4 * (0.5 + rng.NextDouble())));
+            var real = Series(25_000, 20, 4, 1e6, 12, 30);
+            var (mz, y) = Spectrum(crowd.Concat(real));
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - 25_000) < 1), Is.EqualTo(1));
+            var others = found.Where(h => Math.Abs(h.AverageMass - 25_000) >= 1).ToList();
+            Assert.That(others, Is.Empty, string.Join(", ", others.Select(h => $"{h.AverageMass:F1} z{h.MinCharge}-{h.MaxCharge}")));
+        }
+
+        [Test]
         public void UniformNoiseGivesNoSpecies()
         {
             var rng = new Random(7);
