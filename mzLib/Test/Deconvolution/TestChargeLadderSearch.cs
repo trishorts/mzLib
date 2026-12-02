@@ -93,6 +93,55 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ASpeciesAndItsTrueDoubleWithProportionalChargesAreBothReported()
+        {
+            // Real proteins carry charge roughly in proportion to mass, so a true 2M peaks near twice M's charge and its
+            // even charge states land on M's peaks (summed into one centroid, as an instrument reports them). Found on
+            // T-sim v1.1 (R17500_R3a_trap_high): the 2M series' smooth fit followed M's peaks at its even charges, outranked
+            // M, and its subtraction removed M. CSD engine v1 change.
+            // The scenario's own parameters: M μz 34.07 σ 9.12; 2M (half the signal) μz 46.53 σ 12.46, so per-charge height
+            // 0.5 · 9.12 / 12.46 ≈ 0.366 of M's; charges inside m/z 500–3000; ~450 noise peaks at about 0.5% of the maximum.
+            const double m = 31_220.705;
+            var rng = new Random(20261201);
+            var noise = Enumerable.Range(0, 450).Select(_ => (500 + 2500 * rng.NextDouble(), 5e3 * Math.Exp(0.7 * (rng.NextDouble() * 2 - 1))));
+            // Plus the scenario's third species: an isotope-offset pair at 49,256.17 and 49,257.17 Da (abundance 1 and 0.5),
+            // which the centroider merges into one series at their weighted mean. In the trace it is accepted first, and
+            // only then does 2M (3.83e8) outscore M (3.67e8).
+            var peaks = Series(m, 34.07, 9.12, 1e6, 11, 62).Concat(Series(2 * m, 46.53, 12.46, 3.66e5, 21, 124))
+                .Concat(Series(49_256.5, 39.6, 10.6, 1.4e6, 17, 98))
+                .GroupBy(p => Math.Round(p.Mz, 6)).Select(g => (g.Key, g.Sum(p => p.Intensity)))
+                .Concat(noise);
+            var (mz, y) = Spectrum(peaks);
+
+            var masses = new ChargeLadderSearch(Options()).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            Assert.That(masses.Any(x => Math.Abs(x - m) < 2), Is.True, "M lost");
+            Assert.That(masses.Any(x => Math.Abs(x - 2 * m) < 4), Is.True, "2M lost");
+        }
+
+        [Test]
+        public void TheSimulatedTrapScanGivesAllThreeSpecies()
+        {
+            // The exact centroids of the T-sim v1.1 scan where v0 lost M: M 31,220.7 Da beside its true double 62,441.4 Da
+            // (half the signal) and an isotope-offset pair at 49,256.2 / 49,257.2 Da that centroids as one series.
+            string path = System.IO.Path.Combine(TestContext.CurrentContext.TestDirectory, "Deconvolution", "TestData",
+                "TSim_R17500_R3a_trap_high_scan16.tsv");
+            var rows = System.IO.File.ReadLines(path).Where(l => l.Length > 0 && l[0] != '#' && !l.StartsWith("mz"))
+                .Select(l => l.Split('\t')).Select(f => (double.Parse(f[0], System.Globalization.CultureInfo.InvariantCulture),
+                    double.Parse(f[1], System.Globalization.CultureInfo.InvariantCulture))).ToList();
+            var (mz, y) = Spectrum(rows);
+
+            // The prototype's v0 parameters (design/ENGINE.md): charges to 150, so 2M's series (z 21–124) is not truncated.
+            var v0 = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+            var masses = new ChargeLadderSearch(v0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            Assert.That(masses.Any(x => Math.Abs(x - 31_220.7) < 2), Is.True, "M lost");
+            Assert.That(masses.Any(x => Math.Abs(x - 62_441.4) < 4), Is.True, "2M lost");
+            Assert.That(masses.Any(x => Math.Abs(x - 49_256.5) < 3), Is.True, "the isotope-offset pair lost");
+        }
+
+        [Test]
         public void SplitChargeStatesStillGiveOneSpecies()
         {
             // Real unresolved charge states often centroid into a main peak and a shoulder 0.2 Th higher.

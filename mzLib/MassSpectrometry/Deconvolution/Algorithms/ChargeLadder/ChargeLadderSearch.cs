@@ -130,7 +130,8 @@ namespace MassSpectrometry
         /// The same selection without the refinement cache: every candidate is refined again every round. Kept as the
         /// reference the cached <see cref="Find"/> is tested against.
         /// </summary>
-        internal List<LadderHypothesis> FindWithoutCache(double[] mz, double[] intensity)
+        internal List<LadderHypothesis> FindWithoutCache(double[] mz, double[] intensity,
+            List<(LadderHypothesis Accepted, List<LadderHypothesis> Contenders)>? trace = null)
         {
             if (mz.Length == 0) return new List<LadderHypothesis>();
             var candidates = Candidates(mz, intensity);
@@ -141,15 +142,18 @@ namespace MassSpectrometry
             for (int round = 0; round < MaxSpecies; round++)
             {
                 LadderHypothesis? best = null;
+                var contenders = trace == null ? null : new List<LadderHypothesis>();
                 foreach (double m in candidates)
                 {
                     var h = Refine(m, mz, residual, density, null);
                     if (h == null || h.LogNullProbability > maxLog || h.Score <= 0) continue;
                     if (accepted.Any(a => Math.Abs(a.AverageMass - h.AverageMass) <= _options.RelativeTolerance * a.AverageMass)) continue;
+                    contenders?.Add(h);
                     if (best == null || h.Score > best.Score) best = h;
                 }
                 if (best == null) break;
                 accepted.Add(best);
+                trace?.Add((best, contenders!.OrderByDescending(c => c.Score).Take(6).ToList()));
                 var fit = Fit(best, residual);
                 for (int k = 0; k < best.Matches.Count; k++)
                 {
@@ -178,22 +182,43 @@ namespace MassSpectrometry
         /// </summary>
         private static double[] Fit(LadderHypothesis h, double[] intensity)
         {
-            var c = SmoothCoefficients(h, intensity);
+            var own = OwnIntensities(h, intensity);
+            var c = SmoothCoefficients(own);
             return h.Matches.Select(m =>
             {
-                double obs = intensity[m.PeakIndex];
+                double obs = own[m.Charge];
                 return c == null ? obs : Math.Min(obs, Math.Exp(c.Value.A + c.Value.B * m.Charge + c.Value.C * m.Charge * m.Charge));
             }).ToArray();
         }
 
-        private static (double A, double B, double C)? SmoothCoefficients(LadderHypothesis h, double[] intensity)
+        /// <summary>
+        /// Each matched charge state's intensity, capped at the larger of its nearest matched neighbours (within two
+        /// charges on each side). Where another series lands on every other charge state of this one (a true 2M's even
+        /// charges fall on M's peaks), those positions alternate high and low; the cap keeps only what this series' own
+        /// neighbours support, so it is neither ranked nor subtracted on the other species' signal. A series with single
+        /// gaps (neighbours two apart) is unaffected. CSD engine v1.
+        /// </summary>
+        private static Dictionary<int, double> OwnIntensities(LadderHypothesis h, double[] intensity)
         {
-            if (h.Matches.Count < 3) return null;
+            var obs = h.Matches.ToDictionary(m => m.Charge, m => intensity[m.PeakIndex]);
+            var own = new Dictionary<int, double>(obs.Count);
+            foreach (var (z, o) in obs)
+            {
+                double left = obs.TryGetValue(z - 1, out var l1) ? l1 : obs.TryGetValue(z - 2, out var l2) ? l2 : double.NaN;
+                double right = obs.TryGetValue(z + 1, out var r1) ? r1 : obs.TryGetValue(z + 2, out var r2) ? r2 : double.NaN;
+                double cap = double.IsNaN(left) ? (double.IsNaN(right) ? o : right) : double.IsNaN(right) ? left : Math.Max(left, right);
+                own[z] = Math.Min(o, cap);
+            }
+            return own;
+        }
+
+        private static (double A, double B, double C)? SmoothCoefficients(Dictionary<int, double> own)
+        {
+            if (own.Count < 3) return null;
             // Normal equations for ln y = a + b z + c z², weighted by y.
             double s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, t0 = 0, t1 = 0, t2 = 0;
-            foreach (var (z, i) in h.Matches)
+            foreach (var (z, y) in own)
             {
-                double y = intensity[i];
                 if (!(y > 0)) continue;
                 double w = y, l = Math.Log(y), zz = z;
                 s0 += w; s1 += w * zz; s2 += w * zz * zz; s3 += w * zz * zz * zz; s4 += w * zz * zz * zz * zz;
@@ -214,10 +239,10 @@ namespace MassSpectrometry
         /// </summary>
         private static double SmoothScore(LadderHypothesis h, double[] intensity)
         {
-            var c = SmoothCoefficients(h, intensity);
+            var observed = OwnIntensities(h, intensity);
+            var c = SmoothCoefficients(observed);
             if (c == null)
-                return h.ExplainedIntensity * h.Matches.Count / (h.MaxCharge - h.MinCharge + 1);
-            var observed = h.Matches.ToDictionary(m => m.Charge, m => intensity[m.PeakIndex]);
+                return observed.Values.Sum() * h.Matches.Count / (h.MaxCharge - h.MinCharge + 1);
             double score = 0;
             for (int z = h.MinCharge; z <= h.MaxCharge; z++)
             {
