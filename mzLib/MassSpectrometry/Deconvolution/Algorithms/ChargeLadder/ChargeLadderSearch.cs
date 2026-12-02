@@ -112,17 +112,7 @@ namespace MassSpectrometry
                 }
                 if (best == null) break;
                 accepted.Add(best);
-                // Remove what the species explains; a peak left with under a twentieth of its intensity is spent.
-                var fit = Fit(best, residual);
-                var changed = new HashSet<int>();
-                for (int k = 0; k < best.Matches.Count; k++)
-                {
-                    int i = best.Matches[k].PeakIndex;
-                    double before = residual[i];
-                    residual[i] = Math.Max(0, residual[i] - fit[k]);
-                    if (residual[i] < 0.05 * intensity[i]) residual[i] = 0;
-                    if (residual[i] != before) changed.Add(i);
-                }
+                var changed = Subtract(best, mz, intensity, residual, fz);
                 for (int c = 0; c < candidates.Count; c++)
                     if (!dirty[c] && touched[c] != null && touched[c].Overlaps(changed)) dirty[c] = true;
             }
@@ -160,15 +150,51 @@ namespace MassSpectrometry
                 if (best == null) break;
                 accepted.Add(best);
                 trace?.Add((best, contenders!.OrderByDescending(c => c.Score).Take(6).ToList()));
-                var fit = Fit(best, residual);
-                for (int k = 0; k < best.Matches.Count; k++)
-                {
-                    int i = best.Matches[k].PeakIndex;
-                    residual[i] = Math.Max(0, residual[i] - fit[k]);
-                    if (residual[i] < 0.05 * intensity[i]) residual[i] = 0;
-                }
+                Subtract(best, mz, intensity, residual, fz);
             }
             return accepted;
+        }
+
+        /// <summary>
+        /// Removes what an accepted species explains from the residual. At each matched charge state the matched peak loses
+        /// its fitted intensity, and the charge-unknown peaks of its isotope comb lose the same share: walking out from the
+        /// matched peak while each step is at most 1.5 isotope spacings (1.00335/z) and stays inside the species' own
+        /// isotope envelope at that charge (± 3σ of the averagine mass spread, σ ≈ 0.0232·√M Da, divided by z). That is the
+        /// rest of a resolved charge state, which would otherwise build harmonic series (CSD engine v6); in unresolved data
+        /// the comb is the matched peak alone, so other species' peaks nearby are untouched. A peak left with under a
+        /// twentieth of its original intensity is spent. Returns the peaks that changed.
+        /// </summary>
+        private static HashSet<int> Subtract(LadderHypothesis h, double[] mz, double[] intensity, double[] residual, int[] featureCharge)
+        {
+            var fit = Fit(h, residual);
+            var changed = new HashSet<int>();
+            double ownMass = 3 * 0.0232 * Math.Sqrt(h.AverageMass);
+            void Reduce(int j, double keep)
+            {
+                double before = residual[j];
+                residual[j] = Math.Max(0, residual[j] * keep);
+                if (residual[j] < 0.05 * intensity[j]) residual[j] = 0;
+                if (residual[j] != before) changed.Add(j);
+            }
+            for (int k = 0; k < h.Matches.Count; k++)
+            {
+                var (z, i) = h.Matches[k];
+                if (!(residual[i] > 0)) continue;
+                double keep = Math.Max(0, 1 - fit[k] / residual[i]);
+                Reduce(i, keep);
+                double centre = h.AverageMass / z + Constants.ProtonMass, half = ownMass / z, maxGap = 1.5 * 1.00335483507 / z;
+                foreach (int dir in new[] { 1, -1 })
+                {
+                    double last = mz[i];
+                    for (int j = i + dir; j >= 0 && j < mz.Length && Math.Abs(mz[j] - centre) <= half; j += dir)
+                    {
+                        if (Math.Abs(mz[j] - last) > maxGap) break;
+                        if (featureCharge[j] == 0) Reduce(j, keep);
+                        last = mz[j];
+                    }
+                }
+            }
+            return changed;
         }
 
         /// <summary>Every refined, significant hypothesis on the unsubtracted spectrum, best first (diagnostics and tests).</summary>
@@ -442,6 +468,8 @@ namespace MassSpectrometry
                     bestZ = z;
                 }
                 if (best == null) continue;
+                // v6: every other (or every third) isotope of a higher charge also walks as a cluster; it is not made.
+                if (HasPeaksBetweenIsotopes(best, spacing / bestZ, mz, intensity)) continue;
                 foreach (int j in best) assigned[j] = true;
                 double w = best.Sum(j => intensity[j]);
                 features.Add((best.Sum(j => intensity[j] * mz[j]) / w, w, bestZ));
@@ -450,6 +478,37 @@ namespace MassSpectrometry
                 if (!assigned[i] && intensity[i] > 0) features.Add((mz[i], intensity[i], 0));
             features.Sort((a, b) => a.Mz.CompareTo(b.Mz));
             return (features.Select(f => f.Mz).ToArray(), features.Select(f => f.Y).ToArray(), features.Select(f => f.Z).ToArray());
+        }
+
+        /// <summary>
+        /// True when at least half the gaps between consecutive cluster members hold a peak at every 1/f of the spacing
+        /// (f = 2 or 3), at no less than a fifth of the weaker member's intensity: the cluster is then every f-th isotope of
+        /// a charge f times higher, whose own spacing may be too fine to walk at the isotope tolerance (CSD engine v6).
+        /// </summary>
+        private bool HasPeaksBetweenIsotopes(List<int> members, double isotopeSpacingMz, double[] mz, double[] intensity)
+        {
+            var sorted = members.OrderBy(j => mz[j]).ToList();
+            int gaps = sorted.Count - 1;
+            foreach (int f in new[] { 2, 3 })
+            {
+                int occupied = 0;
+                for (int a = 0; a < gaps; a++)
+                {
+                    double floor = 0.2 * Math.Min(intensity[sorted[a]], intensity[sorted[a + 1]]);
+                    bool all = true;
+                    for (int j = 1; j < f && all; j++)
+                    {
+                        double target = mz[sorted[a]] + j * isotopeSpacingMz / f;
+                        double tol = _options.IsotopeTolerancePpm * 1e-6 * target;
+                        all = false;
+                        for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
+                            if (intensity[i] >= floor) { all = true; break; }
+                    }
+                    if (all) occupied++;
+                }
+                if (2 * occupied >= gaps) return true;
+            }
+            return false;
         }
 
         private static readonly Averagine AveragineModel = new();

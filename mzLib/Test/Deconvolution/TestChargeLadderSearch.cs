@@ -261,6 +261,25 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ALargeResolvedSeriesAtHighChargeGivesNoFractionalMasses()
+        {
+            // 40 kDa at z 25–60 with resolved isotopes (as at 140k). Above z ≈ 35 the isotope spacing is under three isotope
+            // tolerances, so the true charge is never tried as a cluster; v4/v5 then formed clusters at z/2 (every other
+            // isotope) and nearby charges, each giving a different wrong mass (T-sim 140k, 30–70 kDa: 2–5% precision).
+            // CSD engine v6: a cluster whose half-spacing positions also hold peaks belongs to a higher charge, so it is not
+            // made; those peaks stay charge-unknown.
+            const double mass = 40_000, sigmaMass = 4.64;
+            var peaks = Enumerable.Range(25, 36).SelectMany(z => Resolved(mass, z, 1e6 * Math.Exp(-0.5 * Math.Pow((z - 40) / 8.0, 2)), sigmaMass));
+            var (mz, y) = Spectrum(peaks.Where(p => p.Intensity > 1e3));
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - mass) < 2.0), Is.EqualTo(1),
+                string.Join(", ", found.Select(h => $"{h.AverageMass:F2} z{h.MinCharge}-{h.MaxCharge}")));
+            Assert.That(found, Has.Count.EqualTo(1), string.Join(", ", found.Select(h => $"{h.AverageMass:F2} z{h.MinCharge}-{h.MaxCharge}")));
+        }
+
+        [Test]
         public void DenseRandomPeaksDoNotFormChargeCertainClusters()
         {
             // At high resolving power spectra are dense. Three random peaks a spacing 1.00335/z apart within 10 ppm are then
