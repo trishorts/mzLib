@@ -301,15 +301,40 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void PartlyResolvedIsotopesWithCompressedSpacingGiveNoOffByOneMasses()
+        {
+            // Partly resolved isotope peaks are pulled toward one another, so their spacing reads short and the fitted charge
+            // high. v9 walked such charges at a third of the spacing and trusted the result: T-sim at 70k (30–50 kDa) and 140k
+            // (50–70 kDa) gained ~1,000 masses at M·(z+1)/z each, e.g. 39,672.6 beside 38,944 (R70000_R3a_single_high scan 6).
+            // CSD engine v11: a cluster walked at the tightened tolerance is merged into one feature, but its charge is left
+            // unknown for the charge ladder to decide; only clusters resolved at the configured tolerance fix their charge.
+            const double mass = 38_944, sigmaMass = 4.6;
+            var peaks = Enumerable.Range(30, 36).SelectMany(z =>
+            {
+                double centre = (mass + z * Proton) / z, height = 1e6 * Math.Exp(-0.5 * Math.Pow((z - 45) / 10.0, 2));
+                return Enumerable.Range(-12, 25).Select(k => (centre + k * 1.00335 / z * 0.98,
+                    height * Math.Exp(-0.5 * Math.Pow(k * 1.00335 / sigmaMass, 2))));
+            }).Where(p => p.Item2 > 1e3);
+            var (mz, y) = Spectrum(peaks);
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+            string list = string.Join(", ", found.Select(h => $"{h.AverageMass:F1} z{h.MinCharge}-{h.MaxCharge} n{h.Matches.Count}"));
+
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - mass) < 2.0), Is.EqualTo(1), list);
+            Assert.That(found, Has.Count.EqualTo(1), list);
+        }
+
+        [Test]
         public void AFewResolvedChargeStatesAtHighChargeAreFound()
         {
-            // 40 kDa at z 44–46 only, isotopes resolved (as at 140k) with 1 ppm centroid jitter. The isotope spacing
-            // (≈ 0.022 Th at m/z 890) is under three 10 ppm tolerances, so v4–v8 never tried these charges as clusters, and
-            // three charge states are too few without them. CSD engine v9: at a charge whose spacing is too fine for the
-            // configured tolerance, the walk uses a third of the spacing instead of skipping the charge.
+            // 40 kDa at z 44–48 only, isotopes resolved (as at 140k) with 1 ppm centroid jitter. The isotope spacing
+            // (≈ 0.022 Th at m/z 890) is under three 10 ppm tolerances, so v4–v8 never tried these charges as clusters and
+            // the isotopes were matched one by one. CSD engine v9: at a charge whose spacing is too fine for the configured
+            // tolerance, the walk uses a third of the spacing instead of skipping the charge (v11: such a cluster's charge is
+            // left to the ladder, so five charge states are needed, as for unresolved data; v9 asked for three).
             const double mass = 40_000, sigmaMass = 4.64;
             var rng = new Random(9);
-            var peaks = new[] { 44, 45, 46 }.SelectMany(z => Resolved(mass, z, 1e6, sigmaMass))
+            var peaks = new[] { 44, 45, 46, 47, 48 }.SelectMany(z => Resolved(mass, z, 1e6, sigmaMass))
                 .Select(p => (p.Mz * (1 + 1e-6 * (2 * rng.NextDouble() - 1)), p.Intensity));
             var (mz, y) = Spectrum(peaks);
 

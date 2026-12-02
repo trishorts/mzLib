@@ -627,7 +627,11 @@ namespace MassSpectrometry
                 if (HasPeaksBetweenIsotopes(best, spacing / bestZ, mz, intensity)) continue;
                 foreach (int j in best) assigned[j] = true;
                 double w = best.Sum(j => intensity[j]);
-                features.Add((best.Sum(j => intensity[j] * mz[j]) / w, w, bestZ));
+                // v11: a cluster walked at a tolerance tighter than the configured one (spacing under three configured
+                // tolerances) is at the edge of resolution, where peaks pull together and the spacing reads short; it is
+                // merged into one feature, but its charge is left to the ladder.
+                int featureZ = spacing / bestZ >= 3 * configuredTol ? bestZ : 0;
+                features.Add((best.Sum(j => intensity[j] * mz[j]) / w, w, featureZ));
             }
             for (int i = 0; i < n; i++)
                 if (!assigned[i] && intensity[i] > 0) features.Add((mz[i], intensity[i], 0));
