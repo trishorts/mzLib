@@ -386,6 +386,34 @@ namespace Test.Deconvolution
             Assert.That(found.Where(h => h.AverageMass < 40_000), Is.Empty, "no fractions: " + list);
         }
 
+        [Test]
+        public void ChargeStatesClaimedByAnotherSpeciesDoNotCutASeriesInTwo()
+        {
+            // T-sim R140000_R3b_mix_high scan 19: 57,619.5 Da is almost exactly 68/67 of 56,780.8 Da, so their ladders
+            // coincide around z67/68. Once the stronger 57,619.5 is accepted it claims those peaks; 56,780.8's windows there
+            // hold only claimed peaks, counted as missing, and the run broke: it was accepted as z19–66 only, and its
+            // unexplained z67–113 later read as its half (28,392 Da, z29–56) in scans 12–30. CSD engine v18: a window
+            // holding a claimed peak and no unclaimed match (abstaining, v12) does not count as missing for contiguity.
+            // Isotope peaks (unresolved at these charges, so charge-unknown) let the stronger species' comb subtraction walk
+            // into the other's overlapping envelope where the ladders coincide, as in the real scan.
+            IEnumerable<(double, double)> Species(double mass, double muZ, double sigmaZ, double height, int zLo, int zHi) =>
+                Enumerable.Range(zLo, zHi - zLo + 1).SelectMany(z =>
+                    Resolved(mass, z, height * Math.Exp(-0.5 * Math.Pow((z - muZ) / sigmaZ, 2)), 0.0232 * Math.Sqrt(mass)));
+            var peaks = Species(57_619.5, 43.7, 12, 5e7, 20, 115).Concat(Species(56_780.8, 56.5, 15, 1e7, 19, 113))
+                .GroupBy(p => Math.Round(p.Item1, 4)).Select(g => (g.Key, g.Sum(p => p.Item2)));
+            var (mz, y) = Spectrum(peaks);
+            var search = new ChargeLadderSearch(Options() with { MaxCharge = 150 });
+
+            var found = search.Find(mz, y);
+            string list = string.Join(", ", found.Select(h => $"{h.AverageMass:F1} z{h.MinCharge}-{h.MaxCharge} s={h.Score:G3}"));
+
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - 57_619.5) < 5), Is.EqualTo(1), list);
+            var m = found.SingleOrDefault(h => Math.Abs(h.AverageMass - 56_780.8) < 5);
+            Assert.That(m, Is.Not.Null, list);
+            Assert.That(m!.MaxCharge, Is.GreaterThanOrEqualTo(100), "the whole series, past the shared charge states: " + list);
+            Assert.That(found.Where(h => h.AverageMass < 40_000), Is.Empty, "no fractions: " + list);
+        }
+
         [TestCase(8_750, 5, true)]
         [TestCase(8_750, -6, true)]
         [TestCase(8_750, 16, false)]

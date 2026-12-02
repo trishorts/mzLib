@@ -598,33 +598,42 @@ namespace MassSpectrometry
         /// <summary>
         /// The strongest peak near each charge state's predicted m/z, kept only within the series: the run of charges
         /// (single missing charges allowed) that holds the most matched intensity. A real species' charge states are
-        /// contiguous; matches scattered over the whole charge range are coincidences.
+        /// contiguous; matches scattered over the whole charge range are coincidences. A window holding a claimed peak and
+        /// no unclaimed match abstains (v12) and is not missing: another species explains it, so it neither supports nor
+        /// breaks the run (v18; two species whose ladders coincide over a few charges otherwise cut the weaker one in two).
         /// </summary>
         private List<(int Charge, int PeakIndex)> Match(double mass, double[] mz, double[] intensity, int[] featureCharge, bool[]? claimed,
             HashSet<int>? touched)
         {
             var all = new List<(int Charge, int PeakIndex)>();
+            var abstaining = new HashSet<int>();
             for (int z = _options.MinCharge; z <= _options.MaxCharge; z++)
             {
                 double target = mass / z + Constants.ProtonMass;
                 double tol = target * _options.RelativeTolerance;
                 int lo = LowerBound(mz, target - tol);
                 int best = -1;
+                bool sawClaimed = false;
                 for (int i = lo; i < mz.Length && mz[i] <= target + tol; i++)
                 {
                     touched?.Add(i);
                     if (featureCharge[i] > 0 && featureCharge[i] != z) continue; // a cluster matches only at its own charge
-                    if (claimed != null && claimed[i]) continue; // v12: what an accepted species explains is not evidence
+                    if (claimed != null && claimed[i]) { sawClaimed = true; continue; } // v12: what an accepted species explains is not evidence
                     if (intensity[i] > 0 && (best < 0 || intensity[i] > intensity[best])) best = i;
                 }
                 if (best >= 0) all.Add((z, best));
+                else if (sawClaimed) abstaining.Add(z);
             }
 
             List<(int, int)> bestRun = new(), run = new();
             double bestSum = 0, sum = 0;
             for (int k = 0; k < all.Count; k++)
             {
-                if (k > 0 && all[k].Charge - all[k - 1].Charge > 2) { run = new(); sum = 0; }
+                int missing = 0;
+                if (k > 0)
+                    for (int z = all[k - 1].Charge + 1; z < all[k].Charge; z++)
+                        if (!abstaining.Contains(z)) missing++;
+                if (missing > 1) { run = new(); sum = 0; }
                 run.Add(all[k]);
                 sum += intensity[all[k].PeakIndex];
                 if (sum > bestSum) { bestSum = sum; bestRun = new List<(int, int)>(run); }
