@@ -996,6 +996,25 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TheSimulatedResolvedTrapScanGivesTheDimerNotADecoyOnItsOddCharges()
+        {
+            // T-sim v1.2 R140000_R2_trap_high, scan 17: a 22,308.5 Da monomer, its dimer (half the signal) and an isotope-offset
+            // pair at 15.4 kDa. From v26 the decoy at the monomer's mass (the dimer's odd charge states) stood with a score
+            // above most true targets' (7.1e8 on v29), while the dimer scored under half of it; v25 had the dimer, at 0.68 of
+            // the decoy. Such decoys made 140k z 21-30 fail conservative (CSD results/a5_fdr, v26-v29).
+            var (mz, y) = TSimScan("TSim_R140000_R2_trap_high_scan17.tsv");
+            var v0 = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+
+            var found = new ChargeLadderSearch(v0).Find(mz, y, withDecoys: true);
+            string list = string.Join(", ", found.Select(h => $"{h.AverageMass:F1}{(h.IsDecoy ? " decoy" : "")}"));
+
+            Assert.That(found.Any(h => !h.IsDecoy && Math.Abs(h.AverageMass - 22_308.53) < 2), Is.True, "monomer lost: " + list);
+            Assert.That(found.Any(h => !h.IsDecoy && Math.Abs(h.AverageMass - 44_617.19) < 4), Is.True, "dimer lost: " + list);
+            Assert.That(found.Any(h => h.IsDecoy && Math.Abs(h.AverageMass - 22_308.53) < 20), Is.False, "decoy on the dimer: " + list);
+        }
+
+        [Test]
         public void TheDimerRuleLeavesChanceDecoysAlone()
         {
             // In random peaks the target at twice a chance decoy's mass has no claimed even charges, so the rule should

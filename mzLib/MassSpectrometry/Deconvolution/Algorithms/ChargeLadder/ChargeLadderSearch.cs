@@ -208,16 +208,21 @@ namespace MassSpectrometry
         }
 
         /// <summary>
-        /// A decoy that wins a round yields to the target at twice its mass when that target explains its peaks at least
-        /// <see cref="DimerYieldFraction"/> as well. Every decoy at X reads exactly the odd charges of a target at 2X, since
-        /// 2X/(2k+1) = X/(k + ½).
+        /// A decoy that wins a round yields to the target at twice its mass when that target is a valid series whose other
+        /// charge states an accepted species has claimed. Every decoy at X reads exactly the odd charges of a target at 2X,
+        /// since 2X/(2k+1) = X/(k + ½).
         /// <list type="bullet">
-        /// <item>When nothing real sits at 2X (chance), that target predicts its even charges into empty windows and the
-        /// smooth score charges it for them, so it scores near zero and the decoy stands.</item>
-        /// <item>When a real dimer sits at 2X beside its monomer, the monomer has claimed the even charges. They abstain,
-        /// so the target scores about as well as the decoy, which otherwise won about half the time, hid the real 2M and
-        /// stood as a strong decoy no false target mirrors (T-sim trap scenarios; CSD A5).</item>
+        /// <item>When a real dimer sits at 2X beside its monomer, the monomer has claimed the even charges, so they abstain.
+        /// Without this rule the decoy won about half the time, hid the real 2M and stood as a strong decoy no false target
+        /// mirrors (T-sim trap scenarios; CSD A5).</item>
+        /// <item>When nothing real sits at 2X (chance), the even charges hold no claimed peaks and the decoy stands: in random
+        /// spectra the rule moves one chance target and one chance decoy of about 2,300.</item>
         /// </list>
+        /// <para>v31: the target no longer has to score at least half the decoy. A resolved dimer's even charge states can
+        /// hold its own isotopes split from the monomer's cluster (v21), small beside its full odd ones, and the neighbour
+        /// cap then cuts the odd ones to them, so the real dimer scored under half the decoy reading the same odd peaks (T-sim
+        /// v1.2 R140000_R2_trap_high scan 17: 0.43 on v26, the decoy at 7.1e8 above most true targets on v29). The claimed
+        /// even charges are the dimer's signature; the score ratio added nothing against chance.</para>
         /// </summary>
         private LadderHypothesis PreferDimerTarget(LadderHypothesis best, double[] mz, double[] residual, double[] intensity,
             int[] featureCharge, bool[] claimed, List<LadderHypothesis> accepted, double maxLog)
@@ -225,7 +230,7 @@ namespace MassSpectrometry
             if (!_options.YieldDecoysToDimers || !best.IsDecoy || 2 * best.AverageMass > _options.SearchMaxMass) return best;
             var dimer = Refine(2 * best.AverageMass, mz, residual, intensity, featureCharge, claimed, null, false);
             if (dimer == null || dimer.LogNullProbability > maxLog || !(dimer.Score > 0)) return best;
-            if (dimer.Score < DimerYieldFraction * best.Score || AlreadyAccepted(accepted, dimer)) return best;
+            if (AlreadyAccepted(accepted, dimer)) return best;
             // The dimer's signature: its other charges are taken by an accepted species (they abstain), at least half as
             // many as it matched. Stray peaks in those windows are not enough; in random spectra they made the rule fire
             // on chance decoys (1,310 target and 1,143 decoy chance series against 1,230 and 1,260 without it).
@@ -241,9 +246,6 @@ namespace MassSpectrometry
             return 2 * abstaining >= dimer.Matches.Count ? dimer : best;
         }
 
-        /// <summary>The share of a winning decoy's score the target at twice its mass needs to take its place: about 1 for a
-        /// real dimer whose even charges abstain, about 0 for chance, so the midpoint.</summary>
-        internal const double DimerYieldFraction = 0.5;
 
         /// <summary>
         /// A target that wins a round yields to the target at twice its mass when it is that target's even half (CSD engine
@@ -264,8 +266,8 @@ namespace MassSpectrometry
         /// where other species' peaks happen to fall (T-sim v1.2 R17500_R3a_mix_pierce scan 28: halves 8 of 12 and 10 of 15;
         /// mix_6 beside the 84 kDa phantom at twice its mass, 4 of about 50).</item>
         /// </list>
-        /// <para>v30 replaces v28's other condition, that M score at least <see cref="DimerYieldFraction"/> of X as a decoy's
-        /// dimer must. It kept halves whose parent fits worse over a wider charge range (R140000_R3b_family_high scan 21: the
+        /// <para>v30 replaces v28's other condition, that M score at least half of X, as a decoy's
+        /// dimer then had to. It kept halves whose parent fits worse over a wider charge range (R140000_R3b_family_high scan 21: the
         /// acetylated form's half, share 0.003 over 18 of 18 charge states, its parent at 0.44 of its score), and it was what
         /// kept mix_6 from the phantom, which the coverage now does (the phantom scored 0.34 of mix_6).</para>
         /// Without this, a half accepted first claimed M's even charge states; with decoys on, its mirror decoy (M's odd
