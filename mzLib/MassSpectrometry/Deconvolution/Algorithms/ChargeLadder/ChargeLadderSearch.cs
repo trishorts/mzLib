@@ -270,6 +270,11 @@ namespace MassSpectrometry
         /// dimer then had to. It kept halves whose parent fits worse over a wider charge range (R140000_R3b_family_high scan 21: the
         /// acetylated form's half, share 0.003 over 18 of 18 charge states, its parent at 0.44 of its score), and it was what
         /// kept mix_6 from the phantom, which the coverage now does (the phantom scored 0.34 of mix_6).</para>
+        /// <para>v32: when X yields to M, M faces the same test against 2M, and so on. A quarter that wins yields to its
+        /// double, which can be a half itself: where a family member at 4X was never a candidate (its vote maximum lay
+        /// within the tolerance of one that refines to an accepted blend), the half 2X stood (T-sim v1.2
+        /// R35000_R3b_family_high scan 17: the dehydrated form's quarter 16,350.0 Da won, its half 32,700.1 Da was reported,
+        /// in 6 scans at 35k z 21-30 on v31).</para>
         /// Without this, a half accepted first claimed M's even charge states; with decoys on, its mirror decoy (M's odd
         /// charge states) then yielded to M by the dimer rule, and the false half stood with no decoy (T-sim v1.2 on v26:
         /// 15 of the 33 half-mass false targets at 17.5k z 11-20 and 140k z 21-30; R17500_R3a_mix_pierce scan 28).
@@ -305,7 +310,9 @@ namespace MassSpectrometry
             if (shares.Count < 3 || shares.Count < HalfCoverage * inside) return best;
             shares.Sort();
             double median = shares.Count % 2 == 1 ? shares[shares.Count / 2] : 0.5 * (shares[shares.Count / 2 - 1] + shares[shares.Count / 2]);
-            return median < HalfOwnShare ? parent : best;
+            // v32: the double may itself be a half (a quarter wins, its double is the half), so the double faces the same
+            // test. Each step doubles the mass, so the chain ends by the search's mass limit.
+            return median < HalfOwnShare ? PreferParentOfHalf(parent, pool, mz, residual, intensity, featureCharge, claimed, accepted, maxLog) : best;
         }
 
         /// <summary>The share of its own a winning target needs at its charge states, above its double's envelope, to keep its
@@ -918,14 +925,27 @@ namespace MassSpectrometry
         /// intensity-weighted mean m/z (the average-mass m/z when the envelope is complete) with its summed intensity and
         /// its charge; every other peak passes through with charge 0 (unknown). Features are sorted by m/z.
         /// </summary>
-        private (double[] Mz, double[] Intensity, int[] Charge) BuildFeatures(double[] mz, double[] intensity)
+        /// <param name="clusters">Receives each cluster made (diagnostics): the charge it was walked at, whether that charge
+        /// is kept on the feature (v11 leaves it to the ladder at the edge of resolution), and its member peaks' indices.</param>
+        private (double[] Mz, double[] Intensity, int[] Charge) BuildFeatures(double[] mz, double[] intensity,
+            List<(int Z, bool ChargeKept, int[] Members)>? clusters = null)
         {
             var splits = new List<(int Z, int F, double Mass)>();
-            var built = BuildFeatures(mz, intensity, null, splits);
+            var built = BuildFeatures(mz, intensity, null, splits, clusters);
             // v24: a cluster is split into two species only where its species shows the second at two or more charge states.
             var corroborated = splits.Where(s => splits.Where(o => o.F == s.F && SameSpecies(o.Mass, s.Mass)).Select(o => o.Z).Distinct()
                 .Count() >= MinSuperposedCharges).ToList();
-            return corroborated.Count == splits.Count ? built : BuildFeatures(mz, intensity, corroborated, null);
+            if (corroborated.Count == splits.Count) return built;
+            clusters?.Clear();
+            return BuildFeatures(mz, intensity, corroborated, null, clusters);
+        }
+
+        /// <summary>The isotope clusters this search makes of a spectrum (diagnostics: their charges against the truth).</summary>
+        internal List<(int Z, bool ChargeKept, int[] Members)> Clusters(double[] mz, double[] intensity)
+        {
+            var clusters = new List<(int Z, bool ChargeKept, int[] Members)>();
+            BuildFeatures(mz, intensity, clusters);
+            return clusters;
         }
 
         /// <summary>
@@ -943,7 +963,8 @@ namespace MassSpectrometry
         /// <param name="allowed">The splits (charge, fraction, cluster mass) that may be made; null allows every one.</param>
         /// <param name="splits">Receives every split the clusters call for, when not null.</param>
         private (double[] Mz, double[] Intensity, int[] Charge) BuildFeatures(double[] mz, double[] intensity,
-            List<(int Z, int F, double Mass)>? allowed, List<(int Z, int F, double Mass)>? splits)
+            List<(int Z, int F, double Mass)>? allowed, List<(int Z, int F, double Mass)>? splits,
+            List<(int Z, bool ChargeKept, int[] Members)>? clusters = null)
         {
             const double spacing = 1.00335483507;
             int n = mz.Length;
@@ -1036,8 +1057,14 @@ namespace MassSpectrometry
                     }
                     features.Add(Feature(lowMembers, lowShare.ToArray(), mz, two.LowZ));
                     features.Add(Feature(best, two.High, mz, bestZ));
+                    clusters?.Add((two.LowZ, true, lowMembers.ToArray()));
+                    clusters?.Add((bestZ, true, best.ToArray()));
                 }
-                else features.Add((best.Sum(j => intensity[j] * mz[j]) / w, w, featureZ));
+                else
+                {
+                    features.Add((best.Sum(j => intensity[j] * mz[j]) / w, w, featureZ));
+                    clusters?.Add((bestZ, featureZ > 0, best.ToArray()));
+                }
             }
             for (int i = 0; i < n; i++)
                 if (!assigned[i] && intensity[i] > 0) features.Add((mz[i], intensity[i], 0));

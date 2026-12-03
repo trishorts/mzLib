@@ -392,6 +392,27 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TheSimulatedUnresolvedFamilyScanGivesTheDehydratedFormNotItsHalfWhenItsQuarterWins()
+        {
+            // T-sim v1.2 R35000_R3b_family_high, scan 17: a 65 kDa family, unresolved at R 35,000. On v31 the dehydrated
+            // form (65,400.3 Da, a tenth of the base) was never a candidate: its vote maximum lay within the tolerance of a
+            // candidate that refines to the accepted base blend. After three rounds its quarter, 16,350.0 Da, won; the half
+            // rule raised it to its double, 32,700.1 Da, which is the dehydrated form's half, and stopped there. The half was
+            // reported in 6 scans at 35k z 21-30, with no decoy to stand for it (CSD results/a5_fdr on v31).
+            var (mz, y) = TSimScan("TSim_R35000_R3b_family_high_scan17.tsv");
+            var v0 = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+
+            var masses = new ChargeLadderSearch(v0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => x > 32_690 && x < 32_710), Is.False, "half of the dehydrated form: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 65_400.35) < 3), Is.True, "the dehydrated form lost: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 65_460.39) < 3), Is.True, "the acetylated form lost: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 65_498.39) < 3), Is.True, "the phosphorylated form lost: " + all);
+        }
+
+        [Test]
         public void TheSimulatedResolvedFamilyScanKeepsTheOxidisedFormApart()
         {
             // T-sim v1.2 R140000_R2_family_high, scan 18: a proteoform family at 8,748.7 Da with an oxidised form 16.0 Da
