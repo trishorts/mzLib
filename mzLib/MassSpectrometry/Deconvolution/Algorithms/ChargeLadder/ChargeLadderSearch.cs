@@ -32,9 +32,11 @@ namespace MassSpectrometry
     /// random with the spectrum's density.</param>
     /// <param name="IsDecoy">A decoy series (CSD A5): its charges are labels z standing for z + ½
     /// (<see cref="ChargeLadderSearch.DecoyChargeOffset"/>), a lattice no ion occupies.</param>
+    /// <param name="ChargeIntensities">Each match's intensity (in match order): the summed intensity of every usable peak in
+    /// its charge window, as the refinement read it (CSD engine v27). Null: the matched peak's own intensity.</param>
     internal sealed record LadderHypothesis(double AverageMass, int MinCharge, int MaxCharge,
         IReadOnlyList<(int Charge, int PeakIndex)> Matches, double ExplainedIntensity, int MissingInteriorCharges, double Score,
-        double LogNullProbability, int ApexCharge = 0, bool IsDecoy = false);
+        double LogNullProbability, int ApexCharge = 0, bool IsDecoy = false, IReadOnlyList<double>? ChargeIntensities = null);
 
     /// <summary>
     /// Finds species in isotopically unresolved MS1 centroids from their charge-state series alone.
@@ -328,7 +330,9 @@ namespace MassSpectrometry
             {
                 var (label, i) = h.Matches[k];
                 if (!(residual[i] > 0)) continue;
-                double keep = Math.Max(0, 1 - fit[k] / residual[i]);
+                // v27: the fitted intensity is a share of the whole window (ChargeIntensities), and every peak there loses it.
+                double total = h.ChargeIntensities is { } read && read[k] > 0 ? read[k] : residual[i];
+                double keep = Math.Max(0, 1 - fit[k] / total);
                 Reduce(i, keep);
                 double z = label + offset;
                 // v20: the other lobes of a merged charge state, the peaks its mass was read from (WindowMean), go with it.
@@ -396,10 +400,12 @@ namespace MassSpectrometry
             var sb = new System.Text.StringBuilder();
             sb.AppendLine($"{h.AverageMass.ToString("F2", inv)} z{h.MinCharge}-{h.MaxCharge} n={h.Matches.Count} score={h.Score.ToString("G4", inv)} " +
                           $"lnP0={h.LogNullProbability.ToString("F1", inv)} fit={(c == null ? "none (not concave)" : "concave")}");
-            foreach (var (z, i) in h.Matches)
+            for (int k = 0; k < h.Matches.Count; k++)
             {
+                var (z, i) = h.Matches[k];
                 double f = c == null ? double.NaN : Math.Exp(c.Value.A + c.Value.B * z + c.Value.C * z * z);
-                sb.AppendLine($"  z{z} mz={fmz[i].ToString("F4", inv)} obs={fy[i].ToString("G4", inv)} own={own[z].ToString("G4", inv)} " +
+                double obs = h.ChargeIntensities?[k] ?? fy[i];
+                sb.AppendLine($"  z{z} mz={fmz[i].ToString("F4", inv)} obs={obs.ToString("G4", inv)} peak={fy[i].ToString("G4", inv)} own={own[z].ToString("G4", inv)} " +
                               $"fit={f.ToString("G4", inv)}{(fz[i] > 0 ? $" cluster z{fz[i]}" : "")}");
             }
             return prefix + sb.ToString();
@@ -441,7 +447,8 @@ namespace MassSpectrometry
         /// </summary>
         private static Dictionary<int, double> OwnIntensities(LadderHypothesis h, double[] intensity)
         {
-            var obs = h.Matches.ToDictionary(m => m.Charge, m => intensity[m.PeakIndex]);
+            var obs = h.Matches.Select((m, k) => (m.Charge, Y: h.ChargeIntensities?[k] ?? intensity[m.PeakIndex]))
+                .ToDictionary(p => p.Charge, p => p.Y);
             var own = new Dictionary<int, double>(obs.Count);
             foreach (var (z, o) in obs)
             {
@@ -631,13 +638,17 @@ namespace MassSpectrometry
                 }
             }
             int missing = (zHi - zLo + 1) - matches.Count;
-            double explained = matches.Sum(m => intensity[m.PeakIndex]);
-            // Two or more charge states fixed by resolved isotope clusters are not chance (v4).
+            // v27: each charge state's intensity is its whole window's, read at the refined mass from the peaks its mass was
+            // read from (v20) and that subtraction takes with it.
+            var read = matches.Select(m => WindowSum(mass, m.Charge, offset, mz, intensity, featureCharge, claimed, m.PeakIndex, touched)).ToList();
+            double explained = read.Sum();
+            // Two or more charge states fixed by resolved isotope clusters are not chance (v4). The chance model is one of
+            // single peaks, so it reads the matched peaks themselves.
             double logNull = matches.Count(m => featureCharge[m.PeakIndex] > 0) >= 2
                 ? double.NegativeInfinity
                 : LogNullProbability(mass, zLo, zHi, abstaining, matches.Select(m => intensity[m.PeakIndex]).ToList(), mz, spectrum, offset);
-            var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0, logNull,
-                matches.MaxBy(m => intensity[m.PeakIndex]).Charge, decoy);
+            int apex = matches[read.IndexOf(read.Max())].Charge;
+            var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0, logNull, apex, decoy, read);
             return hypothesis with { Score = SmoothScore(hypothesis, intensity, abstaining) };
         }
 
@@ -648,6 +659,34 @@ namespace MassSpectrometry
         /// changing from scan to scan; reading the tallest alone put thioredoxin about 1.5 Da light, the lobes' mean
         /// about 0.6 (CSD results/b2_mass_bias). CSD engine v20.
         /// </summary>
+        /// <summary>
+        /// A charge state's intensity: the summed intensity of every usable peak in its window (as <see cref="WindowMean"/>),
+        /// the matched peak always included. CSD engine v27. Reading the matched peak alone made the intensity depend on
+        /// whether the charge state's isotope walk completed: a complete walk becomes one feature with the cluster's summed
+        /// intensity, and a walk broken by a missing isotope leaves single centroids, of which only the tallest was read. At
+        /// R 140,000 a 42 kDa species read 1.8e7 at z 56 (one feature) and 3.5e6 at z 55 (eight centroids, 1.1e7 in all);
+        /// the neighbour cap then cut its complete charge states, and its half, reading only those, outscored it (T-sim v1.2
+        /// R140000_R3a_mix_pierce scan 24). Merged charge states at R 15,000-17,500 are lobed the same way (v20).
+        /// </summary>
+        /// <param name="touched">Collects the window's peaks, so a cached refinement is redone when any of them changes.</param>
+        private double WindowSum(double mass, int label, double offset, double[] mz, double[] intensity, int[] featureCharge,
+            bool[]? claimed, int matched, HashSet<int>? touched)
+        {
+            double target = mass / (label + offset) + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
+            double w = 0;
+            bool sawMatched = false;
+            for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
+            {
+                touched?.Add(i);
+                if (!(intensity[i] > 0)) continue;
+                if (featureCharge[i] > 0 && featureCharge[i] != label) continue;
+                if (claimed != null && claimed[i]) continue;
+                w += intensity[i];
+                if (i == matched) sawMatched = true;
+            }
+            return sawMatched ? w : w + intensity[matched];
+        }
+
         private (double MeanMz, double Weight) WindowMean(double mass, int label, double offset, double[] mz, double[] intensity,
             int[] featureCharge, bool[]? claimed)
         {

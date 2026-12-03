@@ -303,6 +303,35 @@ namespace Test.Deconvolution
             Assert.That(masses.Any(x => Math.Abs(x - 35_034.70 / 3) < 3), Is.False, "a third of mix_7: " + all);
         }
 
+        private static (double[] Mz, double[] Intensity) TSimScan(string file)
+        {
+            string path = System.IO.Path.Combine(TestContext.CurrentContext.TestDirectory, "Deconvolution", "TestData", file);
+            var rows = System.IO.File.ReadLines(path).Where(l => l.Length > 0 && l[0] != '#' && !l.StartsWith("mz"))
+                .Select(l => l.Split('\t')).Select(f => (double.Parse(f[0], System.Globalization.CultureInfo.InvariantCulture),
+                    double.Parse(f[1], System.Globalization.CultureInfo.InvariantCulture))).ToList();
+            return Spectrum(rows);
+        }
+
+        [Test]
+        public void TheSimulatedResolvedMixScanReportsNoHalfOfItsLargestSpecies()
+        {
+            // T-sim v1.2 R140000_R3a_mix_pierce, scan 24. Through v26 the half of mix_6 (41,995.9 Da, two thirds of the
+            // signal), 20,998.1 Da at z 15-40, outscored mix_6 itself (6.1e7 against 4.0e7 before any subtraction):
+            // mix_6's even charge states at z 56-60 read 5-12x its odd ones between them, and each charge state is capped by
+            // its neighbours, so mix_6 lost what its half, reading only the even ones, kept. The spectrum has no such
+            // alternation: at z 56 the isotope walk completed and the cluster became one feature (1.8e7), while at z 55 a
+            // missing isotope broke it and only the tallest of its eight centroids (3.5e6 of 1.1e7) was read (CSD engine v27).
+            var (mz, y) = TSimScan("TSim_R140000_R3a_mix_pierce_scan24.tsv");
+            var v0 = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+
+            var masses = new ChargeLadderSearch(v0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 41_995.90) < 3), Is.True, "mix_6 lost: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 41_995.90 / 2) < 10), Is.False, "half of mix_6: " + all);
+        }
+
         [Test]
         public void TheSimulatedResolvedFamilyScanKeepsTheOxidisedFormApart()
         {
