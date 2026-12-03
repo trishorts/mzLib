@@ -34,10 +34,15 @@ namespace MassSpectrometry
     /// (<see cref="ChargeLadderSearch.DecoyChargeOffset"/>), a lattice no ion occupies.</param>
     /// <param name="ChargeIntensities">Each match's intensity (in match order): the summed intensity of every usable peak in
     /// its charge window, as the refinement read it (CSD engine v27). Null: the matched peak's own intensity.</param>
+    /// <param name="FormCharges">How many of its charge states it read from forms of unmixed clusters (CSD engine v34, v36).</param>
     internal sealed record LadderHypothesis(double AverageMass, int MinCharge, int MaxCharge,
         IReadOnlyList<(int Charge, int PeakIndex)> Matches, double ExplainedIntensity, int MissingInteriorCharges, double Score,
         double LogNullProbability, int ApexCharge = 0, bool IsDecoy = false, IReadOnlyList<double>? ChargeIntensities = null,
-        bool FromForms = false);
+        int FormCharges = 0)
+    {
+        /// <summary>Whether it read any form of an unmixed cluster (CSD engine v34).</summary>
+        public bool FromForms => FormCharges > 0;
+    }
 
     /// <summary>
     /// Finds species in isotopically unresolved MS1 centroids from their charge-state series alone.
@@ -339,10 +344,17 @@ namespace MassSpectrometry
         /// so it was never a contender and its half and third read its forms (T-sim v1.2 R140000_R3b_family_high).
         /// v35: the window is the whole FWHM, the separation the unmixing keeps between forms; two form series closer than
         /// that are one species read from forms centred a few isotopes apart at different charges. At half of it, 4.8 Da
-        /// at 31 kDa, a single species came out again 5.0 Da away (T-sim v1.2 R140000_R3a_single_pierce scan 8).</summary>
+        /// at 31 kDa, a single species came out again 5.0 Da away (T-sim v1.2 R140000_R3a_single_pierce scan 8), its
+        /// second series reading forms at two charge states.
+        /// v36: a series whose forms stand at <see cref="ChargeLadderOptions.MinCharges"/> charge states or more is a ladder
+        /// of its own, as a form seed is (<see cref="FormSeeds"/>), and keeps v34's half width. At 65 kDa the whole FWHM
+        /// (14.0 Da) took an oxidised form, read at 37 charge states 13.0 Da from its base, for the base again, and its
+        /// forms came out as its half and third (T-sim v1.2 R140000_R3b_family_high scan 15).</summary>
         private bool AlreadyAccepted(List<LadderHypothesis> accepted, LadderHypothesis h) =>
             accepted.Any(a => a.IsDecoy == h.IsDecoy && Math.Abs(a.AverageMass - h.AverageMass) <=
-                (a.FromForms && h.FromForms ? 2 * FormHalfWidth(a.AverageMass) : _options.RelativeTolerance * a.AverageMass));
+                (a.FromForms && h.FromForms
+                    ? (h.FormCharges >= _options.MinCharges ? 1 : 2) * FormHalfWidth(a.AverageMass)
+                    : _options.RelativeTolerance * a.AverageMass));
 
         /// <summary>Half the width of a species' own isotope envelope: 3σ of the averagine mass spread, σ ≈ 0.0232·√M Da.</summary>
         internal static double OwnEnvelopeHalfWidth(double mass) => 3 * 0.0232 * Math.Sqrt(mass);
@@ -773,7 +785,7 @@ namespace MassSpectrometry
             // between strata (T-sim v1.2, 17.5k z 11-20: 505 targets on v26, 347 on v27).
             int apex = matches.MaxBy(m => intensity[m.PeakIndex]).Charge;
             var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0, logNull, apex, decoy, read,
-                matches.Any(m => IsForm(featureCharge[m.PeakIndex])));
+                matches.Where(m => IsForm(featureCharge[m.PeakIndex])).Select(m => m.Charge).Distinct().Count());
             return hypothesis with { Score = SmoothScore(hypothesis, intensity, abstaining) };
         }
 

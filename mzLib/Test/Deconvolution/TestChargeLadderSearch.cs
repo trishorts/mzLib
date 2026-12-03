@@ -547,6 +547,23 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void AnOxidisedFormReadWithinAnEnvelopeWidthOfItsBaseIsStillItsOwnSpecies()
+        {
+            // T-sim v1.2 R140000_R3b_family_high, scan 15: the base (65,418.36 Da) and its oxidised form (65,434.38, half
+            // the signal), 16 Da apart, which is 1.15 averagine FWHM (14.0 Da) at 65 kDa. The base reads 3 Da heavy, so
+            // the two series lie 13.0 Da apart. v35 took any two form series within a FWHM for one species: the oxidised
+            // form was dropped, and its forms, read at 37 charge states, came out as its half (32,717) and third (21,811).
+            // A series whose forms stand at enough charge states (MinCharges) is a ladder of its own.
+            var (mz, y) = TSimScan("TSim_R140000_R3b_family_high_scan15.tsv");
+
+            var masses = new ChargeLadderSearch(V0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 65_434.38) < 2), Is.True, "the oxidised form: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 65_434.38 / 2) < 5 || Math.Abs(x - 65_434.38 / 3) < 5), Is.False, all);
+        }
+
+        [Test]
         public void ALowChargeEnvelopeWithATallBackgroundPeakAmongItsIsotopesKeepsItsCharge()
         {
             // T-sim v1.2 R140000_R1_family_high, scan 4: the base form at z 1, isotopes 0-4 at m/z 2132.26-2136.27 and
