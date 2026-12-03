@@ -36,7 +36,8 @@ namespace MassSpectrometry
     /// its charge window, as the refinement read it (CSD engine v27). Null: the matched peak's own intensity.</param>
     internal sealed record LadderHypothesis(double AverageMass, int MinCharge, int MaxCharge,
         IReadOnlyList<(int Charge, int PeakIndex)> Matches, double ExplainedIntensity, int MissingInteriorCharges, double Score,
-        double LogNullProbability, int ApexCharge = 0, bool IsDecoy = false, IReadOnlyList<double>? ChargeIntensities = null);
+        double LogNullProbability, int ApexCharge = 0, bool IsDecoy = false, IReadOnlyList<double>? ChargeIntensities = null,
+        bool FromForms = false);
 
     /// <summary>
     /// Finds species in isotopically unresolved MS1 centroids from their charge-state series alone.
@@ -173,6 +174,9 @@ namespace MassSpectrometry
         /// outside every accepted species' envelope, the maximum is a candidate (T-sim v1.2 R140000_R3b_family_high: the
         /// re-vote peaked at 65,440.3 Da, inside 65,430.1's envelope and beside its spent seed; it refines to the acetylated
         /// form at 65,459.0, which was otherwise never a candidate, while a ladder at half its mass stood in every scan).</para>
+        /// <para>v34: within twice that envelope. A weaker form of the accepted species beside its envelope (a water loss,
+        /// 18 Da below a 40 kDa base whose envelope reaches 13.9 Da) peaks in the re-vote within the tolerance of a candidate
+        /// that refines to the base, so it was never a candidate (T-sim v1.2 R140000_R3a_family_high).</para>
         /// </summary>
         private List<Candidate> NewCandidates(List<Candidate> existing, List<LadderHypothesis> accepted, double[] mz, double[] residual,
             double[] intensity, int[] featureCharge, bool[] claimed, bool withDecoys)
@@ -191,7 +195,7 @@ namespace MassSpectrometry
                     double tol = _options.RelativeTolerance * m;
                     bool near = (i < sorted.Length && sorted[i] - m <= tol) || (i > 0 && m - sorted[i - 1] <= tol);
                     if (!near && !own.Any(a => WithinOwnEnvelope(m, a.AverageMass))) fresh.Add(new Candidate(m, decoy));
-                    else if (latest.IsDecoy == decoy && WithinOwnEnvelope(m, latest.AverageMass)
+                    else if (latest.IsDecoy == decoy && Math.Abs(m - latest.AverageMass) <= 2 * OwnEnvelopeHalfWidth(latest.AverageMass)
                              && Refine(m, mz, residual, intensity, featureCharge, claimed, null, decoy) is { } h
                              && !own.Any(a => WithinOwnEnvelope(h.AverageMass, a.AverageMass)))
                         fresh.Add(new Candidate(m, decoy));
@@ -203,6 +207,7 @@ namespace MassSpectrometry
         private List<Candidate> AllCandidates(double[] mz, double[] intensity, int[] featureCharge, bool withDecoys)
         {
             var all = Candidates(mz, intensity, featureCharge, false).Select(m => new Candidate(m, false)).ToList();
+            all.AddRange(FormSeeds(mz, intensity, featureCharge).Select(m => new Candidate(m, false)));
             if (withDecoys) all.AddRange(Candidates(mz, intensity, featureCharge, true).Select(m => new Candidate(m, true)));
             return all;
         }
@@ -328,12 +333,25 @@ namespace MassSpectrometry
         private static Dictionary<int, double> Readings(LadderHypothesis h, double[] intensity) =>
             h.Matches.Select((m, k) => (m.Charge, Y: h.ChargeIntensities?[k] ?? intensity[m.PeakIndex])).ToDictionary(p => p.Charge, p => p.Y);
 
-        /// <summary>An accepted series on the same lattice within the relative tolerance: the same species again.</summary>
+        /// <summary>An accepted series on the same lattice within the relative tolerance: the same species again. v34: two
+        /// series read from forms of unmixed clusters are the same only within <see cref="FormHalfWidth"/>; their masses
+        /// come from fitted envelopes, and at 65 kDa a +16 Da form lies within the relative tolerance (19.6 Da) of its base,
+        /// so it was never a contender and its half and third read its forms (T-sim v1.2 R140000_R3b_family_high).</summary>
         private bool AlreadyAccepted(List<LadderHypothesis> accepted, LadderHypothesis h) =>
-            accepted.Any(a => a.IsDecoy == h.IsDecoy && Math.Abs(a.AverageMass - h.AverageMass) <= _options.RelativeTolerance * a.AverageMass);
+            accepted.Any(a => a.IsDecoy == h.IsDecoy && Math.Abs(a.AverageMass - h.AverageMass) <=
+                (a.FromForms && h.FromForms ? FormHalfWidth(a.AverageMass) : _options.RelativeTolerance * a.AverageMass));
 
         /// <summary>Half the width of a species' own isotope envelope: 3σ of the averagine mass spread, σ ≈ 0.0232·√M Da.</summary>
         internal static double OwnEnvelopeHalfWidth(double mass) => 3 * 0.0232 * Math.Sqrt(mass);
+
+        /// <summary>
+        /// How far (Da) a form of an unmixed cluster may lie from a series' mass and still be matched (v34): half the
+        /// averagine envelope's FWHM (2.355σ, σ ≈ 0.0232·√M), 5.5 Da at 40 kDa. Forms are at least a FWHM apart, so no window
+        /// takes two; the relative tolerance (300 ppm, 12-20 Da there) would take a base and its +16 Da form together
+        /// at 65 kDa, and leave one of them orphaned for a half-mass ladder (T-sim v1.2 R140000_R3b_family_high scan 13).
+        /// A form's mass is read from its fitted envelope, to a Da or two.
+        /// </summary>
+        internal static double FormHalfWidth(double mass) => 0.5 * 2.355 * 0.0232 * Math.Sqrt(mass);
 
         /// <summary>
         /// The most consecutive charges another species' ladder can claim from this one's by coincidence near charge z: two
@@ -419,13 +437,18 @@ namespace MassSpectrometry
                 if (!(residual[i] > 0)) continue;
                 // v27: the fitted intensity is a share of the whole window (ChargeIntensities), and every peak there loses it.
                 double total = h.ChargeIntensities is { } read && read[k] > 0 ? read[k] : residual[i];
-                double keep = Math.Max(0, 1 - fit[k] / total);
+                // v34: a matched form is its species' whole charge state (the unmixing gave the other forms theirs), so
+                // it goes entirely; a leftover of it read as a half-mass ladder (T-sim v1.2 R140000_R3b_family_high).
+                double keep = IsForm(featureCharge[i]) ? 0 : Math.Max(0, 1 - fit[k] / total);
                 Reduce(i, keep);
                 double z = label + offset;
                 // v20: the other lobes of a merged charge state, the peaks its mass was read from (WindowMean), go with it.
                 double target = h.AverageMass / z + Constants.ProtonMass, tolerance = target * _options.RelativeTolerance;
-                for (int j = LowerBound(mz, target - tolerance); j < mz.Length && mz[j] <= target + tolerance; j++)
-                    if (j != i && !claimed[j] && residual[j] > 0 && (featureCharge[j] == 0 || featureCharge[j] == label)) Reduce(j, keep);
+                // v34: a matched form goes alone (it is the whole charge state); no other form goes with a match
+                if (!IsForm(featureCharge[i]))
+                    for (int j = LowerBound(mz, target - tolerance); j < mz.Length && mz[j] <= target + tolerance; j++)
+                        if (j != i && !claimed[j] && residual[j] > 0 && (Label(featureCharge[j]) == 0 || Label(featureCharge[j]) == label)
+                            && !IsForm(featureCharge[j])) Reduce(j, keep);
                 double centre = h.AverageMass / z + Constants.ProtonMass, half = ownMass / z, maxGap = 1.5 * 1.00335483507 / z;
                 foreach (int dir in new[] { 1, -1 })
                 {
@@ -496,7 +519,7 @@ namespace MassSpectrometry
                 double f = c == null ? double.NaN : Math.Exp(c.Value.A + c.Value.B * z + c.Value.C * z * z);
                 double obs = h.ChargeIntensities?[k] ?? fy[i];
                 sb.AppendLine($"  z{z} mz={fmz[i].ToString("F4", inv)} obs={obs.ToString("G4", inv)} peak={fy[i].ToString("G4", inv)} own={own[z].ToString("G4", inv)} " +
-                              $"fit={f.ToString("G4", inv)}{(fz[i] > 0 ? $" cluster z{fz[i]}" : "")}");
+                              $"fit={f.ToString("G4", inv)}{(Label(fz[i]) > 0 ? $" cluster z{Label(fz[i])}" : "")}{(IsForm(fz[i]) ? " form" : "")}");
             }
             return prefix + sb.ToString();
         }
@@ -653,8 +676,8 @@ namespace MassSpectrometry
             {
                 if (!(intensity[i] > 0)) continue;
                 // A resolved isotope cluster knows its charge and votes only there (v4).
-                int zFrom = featureCharge[i] > 0 ? featureCharge[i] : _options.MinCharge;
-                int zTo = featureCharge[i] > 0 ? featureCharge[i] : _options.MaxCharge;
+                int zFrom = Label(featureCharge[i]) > 0 ? Label(featureCharge[i]) : _options.MinCharge;
+                int zTo = Label(featureCharge[i]) > 0 ? Label(featureCharge[i]) : _options.MaxCharge;
                 for (int z = zFrom; z <= zTo; z++)
                 {
                     double mass = (z + offset) * (mz[i] - Constants.ProtonMass);
@@ -663,7 +686,7 @@ namespace MassSpectrometry
                     vote[b] += intensity[i];
                     massVote[b] += intensity[i] * mass;
                     (charges[b] ??= new HashSet<int>()).Add(z);
-                    if (featureCharge[i] > 0) (clusterCharges[b] ??= new HashSet<int>()).Add(z);
+                    if (Label(featureCharge[i]) > 0) (clusterCharges[b] ??= new HashSet<int>()).Add(z);
                 }
             }
 
@@ -701,17 +724,22 @@ namespace MassSpectrometry
             {
                 matches = Match(mass, mz, intensity, featureCharge, claimed, touched, offset);
                 // A charge state fixed by a resolved isotope cluster counts twice toward MinCharges (v4).
-                if (matches.Count + matches.Count(m => featureCharge[m.PeakIndex] > 0) < _options.MinCharges) return null;
+                if (matches.Count + matches.Count(m => Certain(featureCharge[m.PeakIndex], m.Charge)) < _options.MinCharges) return null;
                 // v20: each charge state is read at the intensity-weighted mean of every peak in its window, not at its
                 // tallest peak alone: real merged charge states are lobed, one centroid per lobe.
-                double w = 0, sum = 0;
-                foreach (var m in matches)
+                var readings = matches.Select(m =>
                 {
-                    var (meanMz, weight) = WindowMean(mass, m.Charge, offset, mz, intensity, featureCharge, claimed);
-                    w += weight;
-                    sum += weight * (m.Charge + offset) * (meanMz - Constants.ProtonMass);
-                }
-                mass = sum / w;
+                    var (meanMz, weight) = WindowMean(mass, m.Charge, offset, mz, intensity, featureCharge, claimed, m.PeakIndex);
+                    return (Mass: (m.Charge + offset) * (meanMz - Constants.ProtonMass), Weight: weight);
+                }).ToList();
+                // v34: a series that reads any form of an unmixed cluster takes the intensity-weighted median of its charge
+                // states' masses. A form's centre can sit a few isotopes off where its cluster holds only part of its
+                // envelope, and where isotopes merge a window holds the family's neighbours too; the mean then drifted 5-13
+                // Da toward the stronger neighbour (T-sim v1.2 R140000_R3a_family_high scan 15, the water loss;
+                // R140000_R3b_family_high scan 13, the acetylated form). Elsewhere the v20 weighted mean stands.
+                mass = matches.Any(m => IsForm(featureCharge[m.PeakIndex]))
+                    ? WeightedMedian(readings)
+                    : readings.Sum(r => r.Weight * r.Mass) / readings.Sum(r => r.Weight);
             }
 
             int zLo = matches.Min(m => m.Charge), zHi = matches.Max(m => m.Charge);
@@ -734,14 +762,15 @@ namespace MassSpectrometry
             double explained = read.Sum();
             // Two or more charge states fixed by resolved isotope clusters are not chance (v4). The chance model is one of
             // single peaks, so it reads the matched peaks themselves.
-            double logNull = matches.Count(m => featureCharge[m.PeakIndex] > 0) >= 2
+            double logNull = matches.Count(m => Certain(featureCharge[m.PeakIndex], m.Charge)) >= 2
                 ? double.NegativeInfinity
                 : LogNullProbability(mass, zLo, zHi, abstaining, matches.Select(m => intensity[m.PeakIndex]).ToList(), mz, spectrum, offset);
             // The reported (apex) charge stays the tallest matched peak's (v29): it sets each report's charge stratum for the
             // calibrated FDR, which was designed and measured on it, and v27's move to the largest window moved reports
             // between strata (T-sim v1.2, 17.5k z 11-20: 505 targets on v26, 347 on v27).
             int apex = matches.MaxBy(m => intensity[m.PeakIndex]).Charge;
-            var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0, logNull, apex, decoy, read);
+            var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0, logNull, apex, decoy, read,
+                matches.Any(m => IsForm(featureCharge[m.PeakIndex])));
             return hypothesis with { Score = SmoothScore(hypothesis, intensity, abstaining) };
         }
 
@@ -766,13 +795,15 @@ namespace MassSpectrometry
             bool[]? claimed, int matched, HashSet<int>? touched)
         {
             double target = mass / (label + offset) + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
+            if (IsForm(featureCharge[matched])) return intensity[matched]; // v34: a matched form is read alone
             double w = 0;
             bool sawMatched = false;
             for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
             {
                 touched?.Add(i);
                 if (!(intensity[i] > 0)) continue;
-                if (featureCharge[i] > 0 && featureCharge[i] != label) continue;
+                if (Label(featureCharge[i]) > 0 && Label(featureCharge[i]) != label) continue;
+                if (IsForm(featureCharge[i])) continue; // v34: forms take no part in a window matched elsewhere
                 if (claimed != null && claimed[i]) continue;
                 w += intensity[i];
                 if (i == matched) sawMatched = true;
@@ -781,14 +812,17 @@ namespace MassSpectrometry
         }
 
         private (double MeanMz, double Weight) WindowMean(double mass, int label, double offset, double[] mz, double[] intensity,
-            int[] featureCharge, bool[]? claimed)
+            int[] featureCharge, bool[]? claimed, int matched)
         {
+            // v34: a matched form is one species' whole charge state, read alone; otherwise forms take no part
+            if (IsForm(featureCharge[matched])) return (mz[matched], intensity[matched]);
             double target = mass / (label + offset) + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
             double w = 0, m = 0;
             for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
             {
                 if (!(intensity[i] > 0)) continue;
-                if (featureCharge[i] > 0 && featureCharge[i] != label) continue;
+                if (Label(featureCharge[i]) > 0 && Label(featureCharge[i]) != label) continue;
+                if (IsForm(featureCharge[i])) continue;
                 if (claimed != null && claimed[i]) continue;
                 w += intensity[i];
                 m += intensity[i] * mz[i];
@@ -888,7 +922,8 @@ namespace MassSpectrometry
                 for (int i = lo; i < mz.Length && mz[i] <= target + tol; i++)
                 {
                     touched?.Add(i);
-                    if (featureCharge[i] > 0 && featureCharge[i] != z) continue; // a cluster matches only at its own charge
+                    if (Label(featureCharge[i]) > 0 && Label(featureCharge[i]) != z) continue; // a cluster matches only at its own charge
+                    if (IsForm(featureCharge[i]) && Math.Abs(mz[i] - target) * (z + offset) > FormHalfWidth(mass)) continue; // v34
                     if (claimed != null && claimed[i]) { sawClaimed = true; continue; } // v12: what an accepted species explains is not evidence
                     if (intensity[i] > 0 && (best < 0 || intensity[i] > intensity[best])) best = i;
                 }
@@ -939,6 +974,9 @@ namespace MassSpectrometry
             clusters?.Clear();
             return BuildFeatures(mz, intensity, corroborated, null, clusters);
         }
+
+        /// <summary>The features this search builds from a spectrum (diagnostics): m/z, intensity and charge (0 when unknown).</summary>
+        internal (double[] Mz, double[] Intensity, int[] Charge) Features(double[] mz, double[] intensity) => BuildFeatures(mz, intensity);
 
         /// <summary>The isotope clusters this search makes of a spectrum (diagnostics: their charges against the truth).</summary>
         internal List<(int Z, bool ChargeKept, int[] Members)> Clusters(double[] mz, double[] intensity)
@@ -1034,7 +1072,39 @@ namespace MassSpectrometry
                     splits?.Add((bestZ, f, clusterMass));
                     if (allowed != null && !allowed.Any(a => a.Z == bestZ && a.F == f && SameSpecies(a.Mass, clusterMass))) superposed = null;
                 }
-                if (superposed is { } two)
+                // v34: a cluster on one isotope lattice may be several forms of one protein (a base, its
+                // oxidised form, its water loss), joined without a valley. Each further form recurs at two charge states
+                // before it is split off (v24), as a superposition must.
+                var forms = superposed == null ? Unmix(best, bestSteps!, bestZ, mz, intensity) : null;
+                // a form's m/z is its fitted envelope's mean, on the line the members' m/z follow over their steps: a weak
+                // form whose far isotopes the walk did not reach would read toward its neighbour from its members alone
+                var walk = bestSteps!;
+                double walkStep = walk.Average(), walkMz = best.Average(j => mz[j]);
+                double walkSxx = walk.Sum(t => (t - walkStep) * (t - walkStep));
+                double slope = walkSxx > 0 ? walk.Select((t, q) => (t - walkStep) * (mz[best[q]] - walkMz)).Sum() / walkSxx : spacing / bestZ;
+                double FormMz(double step) => walkMz + slope * (step - walkStep);
+                if (forms != null)
+                {
+                    var formMasses = forms.Select(f => bestZ * (FormMz(f.MeanStep) - Constants.ProtonMass)).ToList();
+                    for (int j = 1; j < forms.Count; j++) splits?.Add((bestZ, UnmixSplit, formMasses[j]));
+                    if (allowed != null)
+                    {
+                        for (int j = forms.Count - 1; j >= 1; j--)
+                        {
+                            if (allowed.Any(a => a.Z == bestZ && a.F == UnmixSplit && SameSpecies(a.Mass, formMasses[j]))) continue;
+                            for (int q = 0; q < best.Count; q++) forms[0].Share[q] += forms[j].Share[q]; // an uncorroborated form stays with the main one
+                            forms.RemoveAt(j);
+                        }
+                        if (forms.Count == 1) forms = null;
+                    }
+                }
+                if (forms != null)
+                {
+                    // each form keeps the cluster's charge, or none at the edge of resolution (v11)
+                    foreach (var f in forms) features.Add((FormMz(f.MeanStep), f.Share.Sum(), featureZ | FormFlag | (bestZ << WalkShift)));
+                    foreach (var f in forms) clusters?.Add((bestZ, featureZ > 0, best.Where((_, q) => f.Share[q] > 0).ToArray()));
+                }
+                else if (superposed is { } two)
                 {
                     // The species at Z/f goes on past the cluster where the walk at Z stopped at a gap in its own isotopes:
                     // left behind, its last isotopes formed a ladder of their own about 5 Da heavy (T-sim v1.2, 140k).
@@ -1117,6 +1187,220 @@ namespace MassSpectrometry
                 if (s.IndexOf(0) < cut) { m = m.GetRange(0, cut); s = s.GetRange(0, cut); }
                 else { m = m.GetRange(cut + 1, n - cut - 1); s = s.GetRange(cut + 1, n - cut - 1); }
             }
+        }
+
+        /// <summary>The split code v34's forms carry in the corroboration list (v21's superpositions carry their fraction f).</summary>
+        private const int UnmixSplit = -1;
+
+        /// <summary>
+        /// The flag on a feature's charge code that marks it one form of an unmixed cluster (v34). Forms of one cluster are
+        /// separate species, each the whole of its charge state: a window whose matched peak is a form reads that form
+        /// alone, and a window matched elsewhere reads no form (<see cref="WindowMean"/>, <see cref="WindowSum"/>,
+        /// <see cref="Subtract"/>). Averaged with the rest of the window, as v20 averages the lobes of a merged charge state,
+        /// a refinement started between two forms stayed at their blend.
+        /// </summary>
+        private const int FormFlag = 1 << 16;
+
+        /// <summary>Where a form's code keeps the charge its cluster was walked at (v34), above the label and the flag.</summary>
+        private const int WalkShift = 17;
+
+        /// <summary>A feature's charge (0 when unknown), without the form flag.</summary>
+        private static int Label(int code) => code & (FormFlag - 1);
+
+        /// <summary>
+        /// Whether a matched feature fixes its charge state as a resolved cluster does (v4): a charge-certain cluster, or a
+        /// form of an unmixed cluster matched at the charge its cluster was walked at (v34). A form is an averagine envelope
+        /// fitted on a resolved isotope lattice, no chance peak; a ladder at a fraction of its mass reads it at another
+        /// charge and gains nothing from it.
+        /// </summary>
+        private static bool Certain(int code, int charge) => Label(code) > 0 || (IsForm(code) && WalkCharge(code) == charge);
+
+        /// <summary>The charge a form's cluster was walked at (v34); 0 for any other feature.</summary>
+        private static int WalkCharge(int code) => IsForm(code) ? code >> WalkShift : 0;
+
+        /// <summary>
+        /// Candidate masses the forms of unmixed clusters give directly (v34): each form is one species' charge state at its
+        /// cluster's walk charge, so forms of one mass at enough distinct charges (MinCharges) are a candidate at their
+        /// intensity-weighted median. A weak form beside a strong one need not peak in the vote, where leftovers of the
+        /// stronger form, already accepted, still count (T-sim v1.2 R140000_R3a_family_high: the water loss, 18 Da from
+        /// the base).
+        /// </summary>
+        private List<double> FormSeeds(double[] mz, double[] intensity, int[] featureCharge)
+        {
+            var left = Enumerable.Range(0, mz.Length).Where(i => IsForm(featureCharge[i]) && intensity[i] > 0)
+                .Select(i => (Mass: WalkCharge(featureCharge[i]) * (mz[i] - Constants.ProtonMass), Z: WalkCharge(featureCharge[i]), Weight: intensity[i]))
+                .ToList();
+            var seeds = new List<double>();
+            // Around the strongest form left, the forms within the tolerance of it; not a chain of neighbours, which runs
+            // from a water loss through a mis-centred form or two into its base.
+            while (left.Count > 0)
+            {
+                var top = left.MaxBy(f => f.Weight);
+                double tol = _options.RelativeTolerance * top.Mass;
+                var group = left.Where(f => Math.Abs(f.Mass - top.Mass) <= tol).ToList();
+                left.RemoveAll(f => Math.Abs(f.Mass - top.Mass) <= tol);
+                if (group.Select(f => f.Z).Distinct().Count() >= _options.MinCharges)
+                    seeds.Add(WeightedMedian(group.Select(f => (f.Mass, f.Weight)).ToList()));
+            }
+            return seeds;
+        }
+
+        /// <summary>Whether a feature is one form of an unmixed cluster (v34).</summary>
+        private static bool IsForm(int code) => (code & FormFlag) != 0;
+
+
+        /// <summary>A further form's fitted height, as a share of the main form's, below which it is not split off (v34).</summary>
+        internal const double UnmixMinShare = 0.05;
+
+        /// <summary>
+        /// On a further form's own isotopes (near its apex, where its model is at least twice the other forms' together), the
+        /// observed intensity above the other forms' model must reach this share of its own model on at least three quarters
+        /// of at least three isotopes (v34), as v23 asks of a superposition.
+        /// </summary>
+        internal const double UnmixOwnExcess = 0.5;
+
+        /// <summary>
+        /// The forms a walked cluster holds on one isotope lattice (CSD engine v34), or null when it is one. A
+        /// proteoform's oxidised form (+15.995 Da, 15.94 isotope spacings) and water loss (−18.011 Da, −17.95) lie on its
+        /// isotope lattice within 0.06 spacing, so at high resolving power one walk takes all three. v22 cuts them apart
+        /// only at a valley; a weaker form beside a strong one leaves none (T-sim v1.2 R140000_R3a_family_high: 89-93
+        /// isotopes per cluster, the base read at the blend, 5 Da heavy, and the water loss, a tenth of the base, never
+        /// found).
+        /// <para>The main form is an averagine envelope at the cluster's smoothed apex. A further form is the averagine
+        /// envelope, at least one envelope width (FWHM, in isotopes) from every form so far, that explains most of what the
+        /// forms so far leave; it is kept when its height is at least <see cref="UnmixMinShare"/> of the main form's and its
+        /// own isotopes stand above the other forms (<see cref="UnmixOwnExcess"/>). Heights are refitted together
+        /// (non-negative least squares by coordinate descent) after each form. Each member's intensity is shared among the
+        /// forms in proportion to their fitted envelopes there.</para>
+        /// </summary>
+        /// <returns>Each form's share of every member's intensity, in <paramref name="members"/>' order, and the walk step
+        /// of its fitted envelope's mean; the main form first.</returns>
+        private List<(double[] Share, double MeanStep)>? Unmix(List<int> members, List<int> steps, int z, double[] mz, double[] intensity)
+        {
+            int n = members.Count;
+            if (n < 2 * _options.MinClusterIsotopes) return null;
+            int s0 = steps.Min(), length = steps.Max() - s0 + 1;
+            var obs = new double[length];
+            for (int q = 0; q < n; q++) obs[steps[q] - s0] += intensity[members[q]];
+            double clusterMz = members.Sum(j => intensity[j] * mz[j]) / members.Sum(j => intensity[j]);
+            double clusterMass = z * (clusterMz - Constants.ProtonMass);
+            var (profile, apex) = AveragineProfile(clusterMass);
+            // Forms at least an envelope width (FWHM) apart; each is matched only within half that (FormHalfWidth), so no
+            // charge-state window ever takes two.
+            int width = Math.Max(1, profile.Count(v => v >= 0.5));
+            double Model(int centre, int t) { int k = t - centre + apex; return k >= 0 && k < profile.Length ? profile[k] : 0; }
+
+            var smooth = Enumerable.Range(0, length).Select(t => obs[Math.Max(0, t - 1)] + obs[t] + obs[Math.Min(length - 1, t + 1)]).ToArray();
+            var centres = new List<int> { Array.IndexOf(smooth, smooth.Max()) };
+            var heights = new List<double> { 0 };
+            void Refit()
+            {
+                for (int round = 0; round < 20; round++)
+                    for (int j = 0; j < centres.Count; j++)
+                    {
+                        double num = 0, den = 0;
+                        for (int t = 0; t < length; t++)
+                        {
+                            double others = 0;
+                            for (int i = 0; i < centres.Count; i++) if (i != j) others += heights[i] * Model(centres[i], t);
+                            double m = Model(centres[j], t);
+                            num += (obs[t] - others) * m;
+                            den += m * m;
+                        }
+                        heights[j] = den > 0 ? Math.Max(0, num / den) : 0;
+                    }
+            }
+            double Fitted(int t) { double f = 0; for (int i = 0; i < centres.Count; i++) f += heights[i] * Model(centres[i], t); return f; }
+            Refit();
+
+            while (centres.Count < MaxForms)
+            {
+                int bestCentre = -1;
+                double bestGain = 0, bestHeight = 0;
+                for (int c = 0; c < length; c++)
+                {
+                    if (centres.Any(e => Math.Abs(e - c) < width)) continue;
+                    double num = 0, den = 0;
+                    for (int t = 0; t < length; t++) { double m = Model(c, t); num += (obs[t] - Fitted(t)) * m; den += m * m; }
+                    double h = den > 0 ? num / den : 0;
+                    if (h > 0 && h * h * den > bestGain) { bestGain = h * h * den; bestCentre = c; bestHeight = h; }
+                }
+                if (bestCentre < 0 || bestHeight < UnmixMinShare * heights[0]) break;
+                // its own isotopes: near its apex, where it is at least twice the other forms' model together
+                var own = Enumerable.Range(0, length)
+                    .Where(t => Model(bestCentre, t) >= 0.5 && bestHeight * Model(bestCentre, t) >= 2 * Fitted(t)).ToList();
+                int standing = own.Count(t => obs[t] - Fitted(t) >= UnmixOwnExcess * bestHeight * Model(bestCentre, t));
+                if (own.Count < _options.MinClusterIsotopes || 4 * standing < 3 * own.Count) break;
+                centres.Add(bestCentre);
+                heights.Add(bestHeight);
+                Refit();
+                if (heights.Skip(1).Any(h => h < UnmixMinShare * heights[0])) { centres.RemoveAt(centres.Count - 1); heights.RemoveAt(heights.Count - 1); Refit(); break; }
+            }
+            if (centres.Count == 1) return null;
+
+            // Each centre was placed as it was added; with isotope heights scattered a form can sit an isotope or a few off
+            // (a weak form's centre pulled toward its stronger neighbour, the main form's toward a further one). Least
+            // squares over all centres together, one isotope at a time, settles them.
+            double Sse() { double e = 0; for (int t = 0; t < length; t++) { double d = obs[t] - Fitted(t); e += d * d; } return e; }
+            for (int pass = 0, moved = 1; moved > 0 && pass < 20; pass++)
+            {
+                moved = 0;
+                for (int j = 0; j < centres.Count; j++)
+                    foreach (int step in new[] { -1, 1 })
+                    {
+                        int from = centres[j], to = from + step;
+                        if (to < 0 || to >= length || Enumerable.Range(0, centres.Count).Any(i => i != j && Math.Abs(centres[i] - to) < width)) continue;
+                        var kept = heights.ToArray();
+                        double before = Sse();
+                        centres[j] = to;
+                        Refit();
+                        if (Sse() < before * (1 - 1e-9)) { moved++; break; }
+                        centres[j] = from;
+                        for (int i = 0; i < kept.Length; i++) heights[i] = kept[i];
+                    }
+            }
+            if (heights.Skip(1).Any(h => h < UnmixMinShare * heights[0])) return null;
+
+            var shares = centres.Select(_ => new double[n]).ToList();
+            for (int q = 0; q < n; q++)
+            {
+                int t = steps[q] - s0;
+                double total = Fitted(t);
+                for (int j = 0; j < centres.Count; j++)
+                    shares[j][q] = total > 0 ? intensity[members[q]] * heights[j] * Model(centres[j], t) / total
+                        : (j == Enumerable.Range(0, centres.Count).MinBy(i => Math.Abs(centres[i] - t)) ? intensity[members[q]] : 0);
+            }
+            // the envelope's mean isotope, as a walk step: the apex step plus the averagine's mean offset from its apex
+            double meanOffset = Enumerable.Range(0, profile.Length).Sum(k => k * profile[k]) / profile.Sum() - apex;
+            return centres.Select((c, j) => (shares[j], s0 + c + meanOffset)).ToList();
+        }
+
+        /// <summary>The value at which the cumulative weight first reaches half the total (values sorted ascending).</summary>
+        private static double WeightedMedian(List<(double Mass, double Weight)> values)
+        {
+            var sorted = values.OrderBy(v => v.Mass).ToList();
+            double half = 0.5 * sorted.Sum(v => v.Weight), running = 0;
+            foreach (var v in sorted)
+            {
+                running += v.Weight;
+                if (running >= half) return v.Mass;
+            }
+            return sorted[^1].Mass;
+        }
+
+        /// <summary>The most forms one cluster is unmixed into (v34): a base and three modified forms.</summary>
+        private const int MaxForms = 4;
+
+        /// <summary>The averagine isotope profile nearest a mass, in isotope order, as a share of its tallest isotope, and the
+        /// tallest isotope's index.</summary>
+        private static (double[] Profile, int Apex) AveragineProfile(double mass)
+        {
+            int index = AveragineModel.GetMostIntenseMassIndex(mass);
+            double[] masses = AveragineModel.GetAllTheoreticalMasses(index), heights = AveragineModel.GetAllTheoreticalIntensities(index);
+            var order = Enumerable.Range(0, masses.Length).OrderBy(i => masses[i]).ToArray();
+            double max = heights.Max();
+            var profile = order.Select(i => heights[i] / max).ToArray();
+            return (profile, Array.IndexOf(profile, profile.Max()));
         }
 
         /// <summary>One feature from a cluster's members, each carrying the given share of its intensity.</summary>

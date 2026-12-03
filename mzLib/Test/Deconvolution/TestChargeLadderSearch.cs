@@ -450,6 +450,85 @@ namespace Test.Deconvolution
             Assert.That(near.Any(c => c.Z == 20), Is.False, "every other isotope of z 40 walked at z 20: " + all);
         }
 
+        /// <summary>Peaks within 10 ppm summed into one centroid at their weighted m/z, as an instrument centroids them.</summary>
+        private static List<(double Mz, double Intensity)> Centroided(IEnumerable<(double Mz, double Intensity)> peaks)
+        {
+            var merged = new List<(double Mz, double Intensity)>();
+            foreach (var p in peaks.OrderBy(p => p.Mz))
+            {
+                if (merged.Count > 0 && p.Mz - merged[^1].Mz <= 10e-6 * p.Mz)
+                {
+                    var q = merged[^1];
+                    double w = q.Intensity + p.Intensity;
+                    merged[^1] = ((q.Mz * q.Intensity + p.Mz * p.Intensity) / w, w);
+                }
+                else merged.Add(p);
+            }
+            return merged;
+        }
+
+        [Test]
+        public void AFamilyOnOneIsotopeLatticeIsUnmixedIntoItsForms()
+        {
+            // A 40 kDa base with its oxidised form (+15.995 Da, half the signal) and its water loss (−18.011 Da, a tenth) at
+            // z 28-40, isotopes resolved. Both shifts are within 0.06 isotope spacing of a whole number, so every isotope of
+            // the three lies on one lattice and one walk takes them all; no valley separates the water loss (a shoulder)
+            // or the oxidised form. Until v34 the cluster was one feature at their blend (T-sim v1.2
+            // R140000_R3a_family_high: the base read 5 Da heavy, the water loss never found).
+            const double m = 39_846.68;
+            double sigma = 0.0232 * Math.Sqrt(m);
+            double Charge(int z) => Math.Exp(-0.5 * Math.Pow((z - 34) / 3.5, 2));
+            var peaks = Enumerable.Range(28, 13).SelectMany(z =>
+                Resolved(m, z, 1e7 * Charge(z), sigma)
+                    .Concat(Resolved(m + 15.995, z, 5e6 * Charge(z), sigma))
+                    .Concat(Resolved(m - 18.011, z, 1e6 * Charge(z), sigma)));
+            var (mz, y) = Spectrum(Centroided(peaks));
+
+            var masses = new ChargeLadderSearch(V0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - m) < 2), Is.True, "the base: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - (m + 15.995)) < 2), Is.True, "the oxidised form: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - (m - 18.011)) < 3), Is.True, "the water loss: " + all);
+        }
+
+        [Test]
+        public void ALoneEnvelopeWithScatteredIsotopeHeightsIsNotUnmixed()
+        {
+            // One 40 kDa species at z 28-40, every isotope's height scattered by a log-normal factor (σ 0.3, seeded), as
+            // centroid heights scatter in real and simulated spectra. It is one species.
+            const double m = 39_846.68;
+            double sigma = 0.0232 * Math.Sqrt(m);
+            var rng = new Random(20261203);
+            double Scatter() { double u1 = 1 - rng.NextDouble(), u2 = rng.NextDouble(); return Math.Exp(0.3 * Math.Sqrt(-2 * Math.Log(u1)) * Math.Cos(2 * Math.PI * u2)); }
+            var peaks = Enumerable.Range(28, 13)
+                .SelectMany(z => Resolved(m, z, 1e7 * Math.Exp(-0.5 * Math.Pow((z - 34) / 3.5, 2)), sigma))
+                .Select(p => (p.Mz, p.Intensity * Scatter())).ToList();
+            var (mz, y) = Spectrum(peaks);
+
+            var masses = new ChargeLadderSearch(V0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Count(x => Math.Abs(x - m) < 40), Is.EqualTo(1), "one species near 40 kDa: " + all);
+        }
+
+        [Test]
+        public void TheSimulatedResolvedFamilyScanGivesTheBaseOxidisedAndDehydratedFormsApart()
+        {
+            // T-sim v1.2 R140000_R3a_family_high, scan 15: the base (39,846.7 Da), its oxidised form (39,862.7, half the
+            // signal) and its water loss (39,828.6, a tenth) on one isotope lattice, 89-93 isotopes per cluster. On v33
+            // the scan gave 39,852.0 (the blend), 39,888.4 (acetylated) and 39,926.3 (phosphorylated); the water loss was
+            // never reported in any scan, the one species engine v33 missed at 140k R3a (strict Pareto, D22).
+            var (mz, y) = TSimScan("TSim_R140000_R3a_family_high_scan15.tsv");
+
+            var masses = new ChargeLadderSearch(V0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 39_846.68) < 2), Is.True, "the base: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 39_862.67) < 2), Is.True, "the oxidised form: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 39_828.64) < 3), Is.True, "the water loss: " + all);
+        }
+
         [Test]
         public void ALowChargeEnvelopeWithATallBackgroundPeakAmongItsIsotopesKeepsItsCharge()
         {
