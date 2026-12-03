@@ -102,6 +102,45 @@ public class ChargeStateCoalescenceTests
         Assert.That(picked.Labels.Single().Contributors.Single().Charge, Is.EqualTo(31));
     }
 
+    [Test]
+    public void AProteoformsWidthFactorMultipliesItsCoalescedWidth()
+    {
+        // Real merged peaks vary by protein (0.45-0.83x on Pierce and an Exploris 240), so each proteoform can carry its
+        // own factor on the coalescence scale; 1 renders exactly as before.
+        var c = new ChargeStateCoalescence(0.45);
+        var kernel = new IsotopeEnvelopeKernel(29_000);
+        var (mu1, sigma1) = c.Peak(kernel, 31, R17k);
+        var (mu2, sigma2) = c.Peak(kernel, 31, R17k, widthFactor: 1.6);
+
+        Assert.That(mu2, Is.EqualTo(mu1));
+        Assert.That(sigma2, Is.EqualTo(1.6 * sigma1).Within(1e-12));
+        Assert.Throws<ArgumentOutOfRangeException>(() => c.Peak(kernel, 31, R17k, widthFactor: 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => _ = Model(29_000, 31) with { CoalescenceWidthFactor = -1 });
+    }
+
+    [Test]
+    public void TheRenderedProfileAndThePickedLabelsUseEachProteoformsOwnWidth()
+    {
+        var narrow = Model(29_000, 31);
+        var wide = Model(29_000, 31) with { CoalescenceWidthFactor = 1.6 };
+        var times = new[] { 20.0 };
+        var coalescence = new ChargeStateCoalescence(0.45);
+        double Rendered(ProteoformModel m)
+        {
+            var g = new GridRasterizer().Rasterize(new[] { m }, 31, 31, R17k, times, pointsPerSigma: 10, coalescence: coalescence);
+            return Fwhm(g.MzGrid, Enumerable.Range(0, g.MzGrid.Length).Select(b => g.Intensities[0, b]).ToArray());
+        }
+
+        Assert.That(Rendered(wide) / Rendered(narrow), Is.EqualTo(1.6).Within(0.03));
+
+        // The picked centroid and its label come from the same rendering: one centroid at the envelope mean, charge 31.
+        var picked = ProfileCentroider.SimulatePicked(new[] { wide }, 31, 31, R17k, times, pointsPerSigma: 8, coalescence: coalescence);
+        var (meanMz, _) = Envelope(29_000, 31);
+        Assert.That(picked.Scans[0].MassSpectrum.Size, Is.EqualTo(1));
+        Assert.That(picked.Scans[0].MassSpectrum.XArray[0], Is.EqualTo(meanMz).Within(1e-4));
+        Assert.That(picked.Labels.Single().Contributors.Single().Charge, Is.EqualTo(31));
+    }
+
     private static double Fwhm(double[] x, double[] y)
     {
         int top = Array.IndexOf(y, y.Max());

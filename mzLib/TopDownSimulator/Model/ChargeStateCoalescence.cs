@@ -47,13 +47,17 @@ public sealed record ChargeStateCoalescence(double WidthScale, double MergeSpaci
     }
 
     /// <summary>Centre and σ (both m/z) of the coalesced peak.</summary>
-    public (double Mu, double Sigma) Peak(IsotopeEnvelopeKernel kernel, int charge, IPeakWidthModel widthModel)
+    /// <param name="widthFactor">The proteoform's own factor on <see cref="WidthScale"/>
+    /// (<see cref="ProteoformModel.CoalescenceWidthFactor"/>); 1 for the scale alone.</param>
+    public (double Mu, double Sigma) Peak(IsotopeEnvelopeKernel kernel, int charge, IPeakWidthModel widthModel, double widthFactor = 1)
     {
         ArgumentNullException.ThrowIfNull(kernel);
         ArgumentNullException.ThrowIfNull(widthModel);
+        if (!(widthFactor > 0) || !double.IsFinite(widthFactor))
+            throw new ArgumentOutOfRangeException(nameof(widthFactor), widthFactor, "The width factor must be finite and positive.");
         var (meanMz, sigmaEnvelope) = Moments(kernel, charge);
         double sigmaInstrument = widthModel.SigmaAt(meanMz);
-        return (meanMz, WidthScale * Math.Sqrt(sigmaEnvelope * sigmaEnvelope + sigmaInstrument * sigmaInstrument));
+        return (meanMz, widthFactor * WidthScale * Math.Sqrt(sigmaEnvelope * sigmaEnvelope + sigmaInstrument * sigmaInstrument));
     }
 
     /// <summary>The unit-area Gaussian of the coalesced peak, evaluated at <paramref name="mz"/>.</summary>

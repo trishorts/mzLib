@@ -54,7 +54,7 @@ public static class ProfileCentroider
         var kernels = proteoforms.Select(p => new IsotopeEnvelopeKernel(p.MonoisotopicMass)).ToArray();
         var coalesced = proteoforms.Select((p, i) => Enumerable.Range(minCharge, maxCharge - minCharge + 1)
                 .Select(z => coalescence != null && coalescence.Applies(kernels[i], z, widthModel)
-                    ? coalescence.Peak(kernels[i], z, widthModel)
+                    ? coalescence.Peak(kernels[i], z, widthModel, p.CoalescenceWidthFactor)
                     : ((double Mu, double Sigma)?)null)
                 .ToArray())
             .ToArray();

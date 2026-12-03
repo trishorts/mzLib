@@ -43,7 +43,7 @@ public sealed class ForwardModel
         _coalescedPeaks = _species
             .Select(sp => Enumerable.Range(minCharge, maxCharge - minCharge + 1)
                 .Select(z => coalescence != null && coalescence.Applies(sp.Kernel, z, _widthModel)
-                    ? coalescence.Peak(sp.Kernel, z, _widthModel)
+                    ? coalescence.Peak(sp.Kernel, z, _widthModel, sp.Model.CoalescenceWidthFactor)
                     : ((double Mu, double Sigma)?)null)
                 .ToArray())
             .ToArray();
