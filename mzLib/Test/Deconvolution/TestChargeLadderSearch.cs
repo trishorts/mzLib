@@ -412,6 +412,70 @@ namespace Test.Deconvolution
             Assert.That(masses.Any(x => Math.Abs(x - 65_498.39) < 3), Is.True, "the phosphorylated form lost: " + all);
         }
 
+        private static ChargeLadderOptions V0 => new(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+            RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+
+        [Test]
+        public void ASparseHighChargeEnvelopeIsNotClusteredAtAQuarterOfItsCharge()
+        {
+            // T-sim v1.2 R140000_R2_mix_high, scan 12: mix_6 (27,457.7 Da) at z 52 shows 8 of about 30 isotopes near
+            // m/z 529.1 (13, 15, 18-21, 23, 27). Its own cluster needs about half the isotopes averagine predicts at
+            // 27 kDa and fails; every fourth isotope (15, 19, 23, 27), walked at z 13, implies 6.9 kDa, needs three, and on
+            // v32 stood as a z 13 cluster. 18, 20 and 21 sit between them, on the z 52 lattice (CSD
+            // results/b_engine/clusters: at 140k, 2,401 of 3,423 charge-kept clusters of true charge above 50 carry neither
+            // their charge nor a half or third of it).
+            var (mz, y) = TSimScan("TSim_R140000_R2_mix_high_scan12.tsv");
+
+            var clusters = new ChargeLadderSearch(V0).Clusters(mz, y);
+
+            var near = clusters.Where(c => c.Members.Any(j => mz[j] > 528.95 && mz[j] < 529.25)).ToList();
+            string all = string.Join(", ", near.Select(c => $"z{c.Z} n{c.Members.Length} at {c.Members.Average(j => mz[j]):F3}"));
+            Assert.That(near.Any(c => c.Z == 13), Is.False, "every fourth isotope of z 52 walked at z 13: " + all);
+        }
+
+        [Test]
+        public void AHighChargeEnvelopeMissingItsOddIsotopesIsNotClusteredAtHalfItsCharge()
+        {
+            // T-sim v1.2 R140000_R2_mix_pierce, scan 16: mix_6 at z 40 near m/z 687.4 lost isotopes 10, 11, 13, 15 and
+            // 17. The walk at z 40 breaks at each gap; at z 20 it steps over them (12, 14, 16, 18, 20, 22) and wins with six
+            // members. Only two of its five gaps hold a peak at the half step (19 and 21), under the half v6 asks, so on
+            // v32 a z 20 cluster stood; with the true species unable to use it, a ladder at half its mass read it (13.7 kDa,
+            // reported in 4 scans at 140k, no decoy standing for it; CSD results/a5_fdr on v31).
+            var (mz, y) = TSimScan("TSim_R140000_R2_mix_pierce_scan16.tsv");
+
+            var clusters = new ChargeLadderSearch(V0).Clusters(mz, y);
+
+            var near = clusters.Where(c => c.Members.Any(j => mz[j] > 687.30 && mz[j] < 687.60)).ToList();
+            string all = string.Join(", ", near.Select(c => $"z{c.Z} n{c.Members.Length} at {c.Members.Average(j => mz[j]):F3}"));
+            Assert.That(near.Any(c => c.Z == 20), Is.False, "every other isotope of z 40 walked at z 20: " + all);
+        }
+
+        [Test]
+        public void ALowChargeEnvelopeWithATallBackgroundPeakAmongItsIsotopesKeepsItsCharge()
+        {
+            // T-sim v1.2 R140000_R1_family_high, scan 4: the base form at z 1, isotopes 0-4 at m/z 2132.26-2136.27 and
+            // 1-7e5, with an unattributed 7.1e7 peak at 2134.91, two thirds of the way from isotope 2 to 3. That one peak
+            // sits on a finer lattice's position at f = 3, 6, 9, 11, 12, 14 and 15; where few peaks stand around, the first
+            // form of the v33 test took it for one and dropped the z 1 cluster (278 true z 1-5 clusters at 140k).
+            var (mz, y) = TSimScan("TSim_R140000_R1_family_high_scan4.tsv");
+
+            var clusters = new ChargeLadderSearch(V0).Clusters(mz, y);
+
+            var near = clusters.Where(c => c.Members.Any(j => Math.Abs(mz[j] - 2133.2598) < 0.01)).ToList();
+            string all = string.Join(", ", near.Select(c => $"z{c.Z} n{c.Members.Length}"));
+            Assert.That(near.Any(c => c.Z == 1 && c.Members.Length >= 5), Is.True, "the base form's z 1 cluster: " + all);
+        }
+
+        [TestCase(9, 3, 0.07, true)]    // a third of the in-between positions filled where chance fills 7%
+        [TestCase(5, 2, 0.10, true)]
+        [TestCase(9, 1, 0.07, false)]   // one stray peak
+        [TestCase(9, 0, 0.50, false)]   // nothing between members, even where peaks are dense
+        [TestCase(8, 4, 0.50, false)]   // as many filled as chance gives in a dense region
+        public void TheFinerLatticeIsPreferredOnlyWhenItsPositionsHoldMoreThanChanceGives(int positions, int filled, double chance, bool finer)
+        {
+            Assert.That(ChargeLadderSearch.LogBayesFactorFinerLattice(positions, filled, chance) > 0, Is.EqualTo(finer));
+        }
+
         [Test]
         public void TheSimulatedResolvedFamilyScanKeepsTheOxidisedFormApart()
         {

@@ -1016,6 +1016,7 @@ namespace MassSpectrometry
                 if (best == null) continue;
                 // v6: every other (or every third) isotope of a higher charge also walks as a cluster; it is not made.
                 if (HasPeaksBetweenIsotopes(best, spacing / bestZ, mz, intensity)) continue;
+                if (IsOnAFinerLattice(best, bestZ, mz, intensity)) continue;
                 // v22: two envelopes on one isotope lattice, joined by their tails, are two species; keep the starting one.
                 (best, bestSteps) = SeparateJoinedEnvelopes(best, bestSteps!, bestZ, mz, intensity);
                 foreach (int j in best) assigned[j] = true;
@@ -1237,6 +1238,96 @@ namespace MassSpectrometry
                 if (2 * occupied >= gaps) return true;
             }
             return false;
+        }
+
+        /// <summary>
+        /// True when a walked cluster is more likely every f-th isotope of a charge f times higher than a cluster at its own
+        /// charge, for some f whose in-between positions are resolvable (spacing/f at least three isotope tolerances) and
+        /// whose charge f·z the search allows (CSD engine v33). The f − 1 positions in each gap between consecutive members
+        /// are counted as filled when a peak at no less than a fifth of the weaker member stands within the tolerance; the
+        /// chance of that is set by the density of such peaks within <see cref="ChargeLadderOptions.LocalDensityHalfWindow"/>
+        /// around the cluster, members excluded. A filled position's peak lies between a fifth of the weaker and five times
+        /// the stronger of the two members beside it, as an isotope of their envelope would; at least
+        /// <see cref="MinFinerLatticePeaks"/> must be filled. See <see cref="LogBayesFactorFinerLattice"/>.
+        /// <para>v6 asks that half the gaps hold a peak, and only for f = 2 and 3. A high-charge envelope near the detection
+        /// floor loses most of its isotopes; its own cluster then fails the isotope count its mass asks (v5), while every
+        /// f-th isotope, walked at z/f, implies a mass f times smaller, asks for few and stands. T-sim v1.2 at 140k on v32
+        /// (CSD results/b_engine/clusters): of the charge-kept clusters of true charge above 50, 2,401 of 3,423 carried a
+        /// charge that is neither theirs nor a half or third of it, most of them a quarter to a twentieth; at true charge
+        /// 21-30, 140 of 3,400 carried half of it. Such a cluster hides its species (a cluster matches only at its own
+        /// charge) and offers a ladder at a fraction of its mass a charge-certain feature.</para>
+        /// </summary>
+        private bool IsOnAFinerLattice(List<int> members, int z, double[] mz, double[] intensity)
+        {
+            var sorted = members.OrderBy(j => mz[j]).ToList();
+            int gaps = sorted.Count - 1;
+            if (gaps < 1) return false;
+            double lo = mz[sorted[0]], hi = mz[sorted[^1]];
+            double configured = _options.IsotopeTolerancePpm * 1e-6 * 0.5 * (lo + hi);
+            double d = 1.00335483507 / z;
+            // Chance: peaks that could fill a position (within the intensity band any position allows), per m/z, around
+            // the cluster.
+            double floorMin = 0.2 * members.Min(j => intensity[j]), ceilingMax = 5 * members.Max(j => intensity[j]);
+            double w = _options.LocalDensityHalfWindow;
+            var memberSet = members.ToHashSet();
+            int count = 0;
+            for (int i = LowerBound(mz, lo - w); i < mz.Length && mz[i] <= hi + w; i++)
+                if (!memberSet.Contains(i) && intensity[i] >= floorMin && intensity[i] <= ceilingMax) count++;
+            double density = count / (hi - lo + 2 * w);
+            for (int f = 2; f * z <= _options.MaxCharge && d / f >= 3 * configured; f++)
+            {
+                double tol = Math.Min(configured, d / (3 * f));
+                double chance = 1 - Math.Exp(-density * 2 * tol);
+                int positions = 0, filled = 0;
+                for (int a = 0; a < gaps; a++)
+                {
+                    // an isotope between two of its envelope's isotopes is of their order: a fifth of the weaker to five
+                    // times the stronger
+                    double floor = 0.2 * Math.Min(intensity[sorted[a]], intensity[sorted[a + 1]]);
+                    double ceiling = 5 * Math.Max(intensity[sorted[a]], intensity[sorted[a + 1]]);
+                    double gap = mz[sorted[a + 1]] - mz[sorted[a]];
+                    for (int j = 1; j < f; j++)
+                    {
+                        positions++;
+                        // the members' own spacing places the positions: a walk at z/f follows a finer lattice whose
+                        // spacing is not exactly f times its own (z 51 walked at z 26)
+                        double target = mz[sorted[a]] + j * gap / f;
+                        for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
+                            if (intensity[i] >= floor && intensity[i] <= ceiling) { filled++; break; }
+                    }
+                }
+                if (filled >= MinFinerLatticePeaks && LogBayesFactorFinerLattice(positions, filled, chance) > 0) return true;
+            }
+            return false;
+        }
+
+        /// <summary>The in-between peaks a finer lattice needs before it is weighed at all: one peak is no lattice. A single
+        /// tall background peak inside a sparse low-charge cluster otherwise filled one position at several f and, where few
+        /// peaks stand around, outweighed chance (T-sim v1.2 R140000_R1_family_high scan 4: 7.1e7 among a z 1 envelope's
+        /// isotopes at 1-7e5).</summary>
+        internal const int MinFinerLatticePeaks = 2;
+
+        /// <summary>
+        /// The log Bayes factor of a finer lattice against chance, given <paramref name="filled"/> of
+        /// <paramref name="positions"/> in-between positions holding a peak where chance fills each with probability
+        /// <paramref name="chance"/>. On the finer lattice each position is an isotope that survived, or one that dropped out
+        /// and chance filled: 1 − p + p·chance, with the dropout p unknown (uniform on 0-1, integrated). Against the cluster's
+        /// own charge, only chance fills them. With nothing filled the finer lattice gains nothing however dense the peaks.
+        /// </summary>
+        internal static double LogBayesFactorFinerLattice(int positions, int filled, double chance)
+        {
+            const int steps = 400;
+            int empty = positions - filled;
+            var terms = new double[steps];
+            for (int s = 0; s < steps; s++)
+            {
+                double p = (s + 0.5) / steps;
+                terms[s] = filled * Math.Log(1 - p + p * chance) + empty * Math.Log(p * (1 - chance));
+            }
+            double max = terms.Max();
+            double finer = max + Math.Log(terms.Sum(t => Math.Exp(t - max)) / steps);
+            double own = (filled > 0 ? filled * Math.Log(chance) : 0) + (empty > 0 ? empty * Math.Log(1 - chance) : 0);
+            return finer - own;
         }
 
         private static readonly Averagine AveragineModel = new();

@@ -96,6 +96,15 @@
     <None Update="Deconvolution\TestData\TSim_R140000_R3b_family_high_scan21.tsv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Update="Deconvolution\TestData\TSim_R140000_R1_family_high_scan4.tsv">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Update="Deconvolution\TestData\TSim_R140000_R2_mix_high_scan12.tsv">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Update="Deconvolution\TestData\TSim_R140000_R2_mix_pierce_scan16.tsv">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Update="Deconvolution\TestData\TSim_R35000_R3b_family_high_scan17.tsv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
