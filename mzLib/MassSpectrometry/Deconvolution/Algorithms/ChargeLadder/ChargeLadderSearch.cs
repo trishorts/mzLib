@@ -675,7 +675,8 @@ namespace MassSpectrometry
         }
 
         /// <summary>Masses at local maxima of the charge-series vote that enough distinct charges support. On the decoy
-        /// lattice a peak votes for (z + ½)·(x − p) at each label z; a cluster votes at the label of its own charge.</summary>
+        /// lattice a peak votes for (z + ½)·(x − p) at each label z; a cluster or form votes on the target lattice only
+        /// (A5 variant B).</summary>
         private List<double> Candidates(double[] mz, double[] intensity, int[] featureCharge, bool decoy)
         {
             double offset = Offset(decoy);
@@ -690,6 +691,8 @@ namespace MassSpectrometry
             for (int i = 0; i < mz.Length; i++)
             {
                 if (!(intensity[i] > 0)) continue;
+                // A5 variant B: a decoy reads no charge-certain feature (Match), so none votes on the decoy lattice.
+                if (decoy && (IsForm(featureCharge[i]) || Label(featureCharge[i]) > 0)) continue;
                 // A resolved isotope cluster knows its charge and votes only there (v4).
                 int zFrom = Label(featureCharge[i]) > 0 ? Label(featureCharge[i]) : _options.MinCharge;
                 int zTo = Label(featureCharge[i]) > 0 ? Label(featureCharge[i]) : _options.MaxCharge;
@@ -939,9 +942,9 @@ namespace MassSpectrometry
                     touched?.Add(i);
                     if (Label(featureCharge[i]) > 0 && Label(featureCharge[i]) != z) continue; // a cluster matches only at its own charge
                     if (IsForm(featureCharge[i]) && Math.Abs(mz[i] - target) * (z + offset) > FormHalfWidth(mass)) continue; // v34
-                    // A5 variant A: a form is one species' charge state at its walk charge, read by a target only there and
-                    // at its own mass; a decoy (charge z + 1/2) reading it at label z has no target mirror.
-                    if (offset != 0 && IsForm(featureCharge[i])) continue;
+                    // A5 variant B: a form or a resolved cluster is one species' charge state at its own charge, read by a
+                    // target only there and at its own mass; a decoy (charge z + 1/2) reading it at label z has no target mirror.
+                    if (offset != 0 && (IsForm(featureCharge[i]) || Label(featureCharge[i]) > 0)) continue;
                     if (claimed != null && claimed[i]) { sawClaimed = true; continue; } // v12: what an accepted species explains is not evidence
                     if (intensity[i] > 0 && (best < 0 || intensity[i] > intensity[best])) best = i;
                 }

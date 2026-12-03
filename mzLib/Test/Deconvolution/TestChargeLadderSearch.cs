@@ -583,6 +583,30 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void AHalfChargeDecoyNeverReadsAChargeCertainFeature()
+        {
+            // A5 variant B: a resolved isotope cluster knows its charge, as a form does; a target reads it only at that
+            // charge, so a decoy at label z (charge z + 1/2) reading a cluster walked at z has no target mirror either.
+            // Every T-sim scan in the test data.
+            var reading = new List<string>();
+            int decoyCount = 0;
+            foreach (string file in System.IO.Directory.GetFiles(System.IO.Path.Combine(TestContext.CurrentContext.TestDirectory, "Deconvolution", "TestData"), "TSim_*.tsv"))
+            {
+                var (mz, y) = TSimScan(System.IO.Path.GetFileName(file));
+                var search = new ChargeLadderSearch(V0);
+                var (_, _, codes) = search.Features(mz, y);
+                foreach (var h in search.Find(mz, y, withDecoys: true).Where(h => h.IsDecoy))
+                {
+                    decoyCount++;
+                    if (h.Matches.Any(m => (codes[m.PeakIndex] & 0x1FFFF) != 0))
+                        reading.Add($"{System.IO.Path.GetFileName(file)} {h.AverageMass:F2}");
+                }
+            }
+            Assert.That(decoyCount, Is.GreaterThan(0));
+            Assert.That(reading, Is.Empty, "decoys reading charge-certain features: " + string.Join("; ", reading));
+        }
+
+        [Test]
         public void ALowChargeEnvelopeWithATallBackgroundPeakAmongItsIsotopesKeepsItsCharge()
         {
             // T-sim v1.2 R140000_R1_family_high, scan 4: the base form at z 1, isotopes 0-4 at m/z 2132.26-2136.27 and
