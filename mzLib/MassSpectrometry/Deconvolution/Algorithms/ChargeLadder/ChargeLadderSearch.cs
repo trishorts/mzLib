@@ -146,7 +146,7 @@ namespace MassSpectrometry
                 var changed = Subtract(best, mz, intensity, residual, fz, claimed);
                 for (int c = 0; c < candidates.Count; c++)
                     if (!dirty[c] && touched[c] != null && touched[c]!.Overlaps(changed)) dirty[c] = true;
-                foreach (var m in NewCandidates(candidates, accepted, mz, residual, fz, withDecoys))
+                foreach (var m in NewCandidates(candidates, accepted, mz, residual, intensity, fz, claimed, withDecoys))
                 {
                     candidates.Add(m);
                     cached.Add(null);
@@ -162,11 +162,18 @@ namespace MassSpectrometry
         /// A species within a vote bin or two of a stronger one is no local maximum of the first vote; once the stronger one
         /// is subtracted it is, so it competes with its own fractions on equal terms. CSD engine v16. A maximum inside an
         /// accepted species' own isotope envelope is what its subtraction left, not a new species (v17).
+        /// <para>v25: a maximum inside the envelope of the species just accepted is judged by where it refines, not where it
+        /// sits. The first vote can merge several species into one maximum; the leftover of the accepted blend then peaks
+        /// between it and a species it hid, and that species is where the maximum refines to. When the refinement lands
+        /// outside every accepted species' envelope, the maximum is a candidate (T-sim v1.2 R140000_R3b_family_high: the
+        /// re-vote peaked at 65,440.3 Da, inside 65,430.1's envelope and beside its spent seed; it refines to the acetylated
+        /// form at 65,459.0, which was otherwise never a candidate, while a ladder at half its mass stood in every scan).</para>
         /// </summary>
         private List<Candidate> NewCandidates(List<Candidate> existing, List<LadderHypothesis> accepted, double[] mz, double[] residual,
-            int[] featureCharge, bool withDecoys)
+            double[] intensity, int[] featureCharge, bool[] claimed, bool withDecoys)
         {
             var fresh = new List<Candidate>();
+            var latest = accepted[^1];
             // Each lattice is re-voted on its own: a species' leftover lies on the lattice it was found on.
             foreach (bool decoy in withDecoys ? new[] { false, true } : new[] { false })
             {
@@ -179,6 +186,10 @@ namespace MassSpectrometry
                     double tol = _options.RelativeTolerance * m;
                     bool near = (i < sorted.Length && sorted[i] - m <= tol) || (i > 0 && m - sorted[i - 1] <= tol);
                     if (!near && !own.Any(a => WithinOwnEnvelope(m, a.AverageMass))) fresh.Add(new Candidate(m, decoy));
+                    else if (latest.IsDecoy == decoy && WithinOwnEnvelope(m, latest.AverageMass)
+                             && Refine(m, mz, residual, intensity, featureCharge, claimed, null, decoy) is { } h
+                             && !own.Any(a => WithinOwnEnvelope(h.AverageMass, a.AverageMass)))
+                        fresh.Add(new Candidate(m, decoy));
                 }
             }
             return fresh;
@@ -285,7 +296,7 @@ namespace MassSpectrometry
                 accepted.Add(best);
                 trace?.Add((best, contenders!.OrderByDescending(c => c.Score).Take(6).ToList()));
                 Subtract(best, mz, intensity, residual, fz, claimed);
-                candidates.AddRange(NewCandidates(candidates, accepted, mz, residual, fz, withDecoys));
+                candidates.AddRange(NewCandidates(candidates, accepted, mz, residual, intensity, fz, claimed, withDecoys));
             }
             return Reported(accepted);
         }
@@ -369,7 +380,7 @@ namespace MassSpectrometry
                     if (best == null) break;
                     accepted.Add(best);
                     Subtract(best, fmz, spectrum, fy, fz, claimed);
-                    candidates.AddRange(NewCandidates(candidates, accepted, fmz, fy, fz, false));
+                    candidates.AddRange(NewCandidates(candidates, accepted, fmz, fy, spectrum, fz, claimed, false));
                     prefix.AppendLine($"after round {round}: subtracted {best.AverageMass.ToString("F2", inv)}");
                 }
             }

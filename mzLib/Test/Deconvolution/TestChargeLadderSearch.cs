@@ -259,6 +259,29 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TheSimulatedLargeFamilyScanReportsTheAcetylatedFormNotItsHalf()
+        {
+            // T-sim v1.2 R140000_R3b_family_high, scan 13: a 65 kDa proteoform family (base, +O, +Ac, +P, -H2O). Until
+            // v25 the acetylated form (65,460.4 Da, 0.3) was never a candidate, and from its even charge states a ladder
+            // at half its mass (32,729.4 Da, z 11-29) stood in every scan: 48 of the 67 half-mass false targets at 140k,
+            // z 11-30 (CSD results/a5_fdr, v23).
+            string path = System.IO.Path.Combine(TestContext.CurrentContext.TestDirectory, "Deconvolution", "TestData",
+                "TSim_R140000_R3b_family_high_scan13.tsv");
+            var rows = System.IO.File.ReadLines(path).Where(l => l.Length > 0 && l[0] != '#' && !l.StartsWith("mz"))
+                .Select(l => l.Split('\t')).Select(f => (double.Parse(f[0], System.Globalization.CultureInfo.InvariantCulture),
+                    double.Parse(f[1], System.Globalization.CultureInfo.InvariantCulture))).ToList();
+            var (mz, y) = Spectrum(rows);
+            var v0 = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+
+            var masses = new ChargeLadderSearch(v0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 65_460.39) < 3), Is.True, "the acetylated form lost: " + all);
+            Assert.That(masses.Any(x => x > 32_690 && x < 32_760), Is.False, "half of a family member: " + all);
+        }
+
+        [Test]
         public void TheSimulatedResolvedFamilyScanKeepsTheOxidisedFormApart()
         {
             // T-sim v1.2 R140000_R2_family_high, scan 18: a proteoform family at 8,748.7 Da with an oxidised form 16.0 Da

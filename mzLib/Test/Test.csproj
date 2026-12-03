@@ -87,6 +87,9 @@
     <None Update="Deconvolution\TestData\TSim_R140000_R2_family_high_scan18.tsv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Update="Deconvolution\TestData\TSim_R140000_R3b_family_high_scan13.tsv">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Update="Deconvolution\TestData\Cytc_MSV000084001_Cyto1_scan428.tsv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
