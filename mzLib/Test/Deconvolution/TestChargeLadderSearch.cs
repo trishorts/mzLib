@@ -282,6 +282,28 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TheSimulatedHighChargeMixScanReportsNoThirdOfASpecies()
+        {
+            // T-sim v1.2 R140000_R3a_mix_pierce, scan 15: eight 30-50 kDa species. Since at least v20 a ladder at a third of
+            // mix_7 (35,034.7 Da), 11,678.3 Da at z 14-20, stood in four scans, three of its charge states charge-certain
+            // clusters at z 14, 18 and 20 where mix_7 sits at z 42, 54 and 60 (CSD results/a5_fdr, 140k z 11-20 on v25).
+            string path = System.IO.Path.Combine(TestContext.CurrentContext.TestDirectory, "Deconvolution", "TestData",
+                "TSim_R140000_R3a_mix_pierce_scan15.tsv");
+            var rows = System.IO.File.ReadLines(path).Where(l => l.Length > 0 && l[0] != '#' && !l.StartsWith("mz"))
+                .Select(l => l.Split('\t')).Select(f => (double.Parse(f[0], System.Globalization.CultureInfo.InvariantCulture),
+                    double.Parse(f[1], System.Globalization.CultureInfo.InvariantCulture))).ToList();
+            var (mz, y) = Spectrum(rows);
+            var v0 = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+
+            var masses = new ChargeLadderSearch(v0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 35_034.70) < 3), Is.True, "mix_7 lost: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 35_034.70 / 3) < 3), Is.False, "a third of mix_7: " + all);
+        }
+
+        [Test]
         public void TheSimulatedResolvedFamilyScanKeepsTheOxidisedFormApart()
         {
             // T-sim v1.2 R140000_R2_family_high, scan 18: a proteoform family at 8,748.7 Da with an oxidised form 16.0 Da

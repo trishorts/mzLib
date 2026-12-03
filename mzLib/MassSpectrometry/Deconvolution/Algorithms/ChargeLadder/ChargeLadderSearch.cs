@@ -1050,9 +1050,16 @@ namespace MassSpectrometry
         }
 
         /// <summary>
-        /// True when at least half the gaps between consecutive cluster members hold a peak at every 1/f of the spacing
-        /// (f = 2 or 3), at no less than a fifth of the weaker member's intensity: the cluster is then every f-th isotope of
-        /// a charge f times higher, whose own spacing may be too fine to walk at the isotope tolerance (CSD engine v6).
+        /// True when at least half the gaps between consecutive cluster members hold a peak at a multiple of 1/f of the
+        /// spacing (f = 2 or 3), at no less than a fifth of the weaker member's intensity: the cluster is then every f-th
+        /// isotope of a charge f times higher, whose own spacing may be too fine to walk at the isotope tolerance (CSD
+        /// engine v6).
+        /// <para>v26: a gap counts when any of its f − 1 positions holds a peak, not only when all do. With real intensity
+        /// scatter and a detection floor, a high-charge envelope loses isotopes at random; at f = 3 both positions of a gap
+        /// survive only (1 − p)² of the time, so with a third of the isotopes gone the test missed true every-third-isotope
+        /// clusters (T-sim v1.2 R140000_R3a_mix_pierce scan 15: mix_7, 35,034.7 Da at z 42, lost isotopes 16, 19, 22 and
+        /// 24; the walk at z 14 took 17, 20, 23, 26, 29 with one of four gaps full, and a ladder at a third of mix_7 stood in
+        /// four scans). At f = 2 a gap has one position, so nothing changes there.</para>
         /// </summary>
         private bool HasPeaksBetweenIsotopes(List<int> members, double isotopeSpacingMz, double[] mz, double[] intensity)
         {
@@ -1064,17 +1071,16 @@ namespace MassSpectrometry
                 for (int a = 0; a < gaps; a++)
                 {
                     double floor = 0.2 * Math.Min(intensity[sorted[a]], intensity[sorted[a + 1]]);
-                    bool all = true;
-                    for (int j = 1; j < f && all; j++)
+                    bool any = false;
+                    for (int j = 1; j < f && !any; j++)
                     {
                         double target = mz[sorted[a]] + j * isotopeSpacingMz / f;
                         // windows at 1/f of the spacing stay clear of the members themselves (v9)
                         double tol = Math.Min(_options.IsotopeTolerancePpm * 1e-6 * target, isotopeSpacingMz / (3 * f));
-                        all = false;
                         for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
-                            if (intensity[i] >= floor) { all = true; break; }
+                            if (intensity[i] >= floor) { any = true; break; }
                     }
-                    if (all) occupied++;
+                    if (any) occupied++;
                 }
                 if (2 * occupied >= gaps) return true;
             }
