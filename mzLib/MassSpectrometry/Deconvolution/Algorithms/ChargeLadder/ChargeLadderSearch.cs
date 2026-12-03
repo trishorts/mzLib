@@ -784,6 +784,31 @@ namespace MassSpectrometry
         /// </summary>
         private (double[] Mz, double[] Intensity, int[] Charge) BuildFeatures(double[] mz, double[] intensity)
         {
+            var splits = new List<(int Z, int F, double Mass)>();
+            var built = BuildFeatures(mz, intensity, null, splits);
+            // v24: a cluster is split into two species only where its species shows the second at two or more charge states.
+            var corroborated = splits.Where(s => splits.Where(o => o.F == s.F && SameSpecies(o.Mass, s.Mass)).Select(o => o.Z).Distinct()
+                .Count() >= MinSuperposedCharges).ToList();
+            return corroborated.Count == splits.Count ? built : BuildFeatures(mz, intensity, corroborated, null);
+        }
+
+        /// <summary>
+        /// The number of a species' charge states at which its clusters must each hold a second species at a fraction of
+        /// the charge before any of them is split (CSD engine v24). A real monomer beside its dimer is on every even charge
+        /// state of the dimer where the monomer's own charge state is, and each reads 7-15x its neighbours (T-sim v1.2
+        /// R140000_R1_trap_high: z 4, 6 and 8 of 6,883.8 Da). Chance does not repeat that way: a faint real cluster whose
+        /// isotope near the noise dipped reads 2-4x at one charge state (MSV000084001 Cyto_1 scan 428: z 14 of 12,244 Da).
+        /// </summary>
+        internal const int MinSuperposedCharges = 2;
+
+        /// <summary>Two masses the ladder would take for one species (as for accepted species, within the relative tolerance).</summary>
+        private bool SameSpecies(double a, double b) => Math.Abs(a - b) <= _options.RelativeTolerance * Math.Max(a, b);
+
+        /// <param name="allowed">The splits (charge, fraction, cluster mass) that may be made; null allows every one.</param>
+        /// <param name="splits">Receives every split the clusters call for, when not null.</param>
+        private (double[] Mz, double[] Intensity, int[] Charge) BuildFeatures(double[] mz, double[] intensity,
+            List<(int Z, int F, double Mass)>? allowed, List<(int Z, int F, double Mass)>? splits)
+        {
             const double spacing = 1.00335483507;
             int n = mz.Length;
             var assigned = new bool[n];
@@ -844,6 +869,13 @@ namespace MassSpectrometry
                 int featureZ = spacing / bestZ >= 3 * configuredTol ? bestZ : 0;
                 // v21: a charge-certain cluster may be two species, one at its charge and one at a fraction of it.
                 var superposed = featureZ > 0 ? Superposed(best, bestSteps!, bestZ, mz, intensity) : null;
+                if (superposed is { } candidate)
+                {
+                    double clusterMass = bestZ * (best.Sum(j => intensity[j] * mz[j]) / w - Constants.ProtonMass);
+                    int f = bestZ / candidate.LowZ;
+                    splits?.Add((bestZ, f, clusterMass));
+                    if (allowed != null && !allowed.Any(a => a.Z == bestZ && a.F == f && SameSpecies(a.Mass, clusterMass))) superposed = null;
+                }
                 if (superposed is { } two)
                 {
                     // The species at Z/f goes on past the cluster where the walk at Z stopped at a gap in its own isotopes:

@@ -234,6 +234,31 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void AFaintRealCytochromeScanIsNotTakenForAFractionOfItsMass()
+        {
+            // MSV000084001 190226_Cyto_1 scan 428 (Q Exactive, R 70,000): bovine cytochrome c late in its elution, three
+            // variants (12,228.9, 12,243.8, 12,257.6 Da) whose clusters are hundreds to a few thousand counts. Where an
+            // isotope near the noise dips, the isotopes beside it read two to four times the geometric mean of their
+            // neighbours by chance. v21-v23 took such clusters for a second species at half their charge and reported
+            // 6,123.0 Da, half of 12,243.8 (CSD results/b_engine, v23 on T-std).
+            string path = System.IO.Path.Combine(TestContext.CurrentContext.TestDirectory, "Deconvolution", "TestData",
+                "Cytc_MSV000084001_Cyto1_scan428.tsv");
+            var rows = System.IO.File.ReadLines(path).Where(l => l.Length > 0 && l[0] != '#' && !l.StartsWith("mz"))
+                .Select(l => l.Split('\t')).Select(f => (double.Parse(f[0], System.Globalization.CultureInfo.InvariantCulture),
+                    double.Parse(f[1], System.Globalization.CultureInfo.InvariantCulture))).ToList();
+            var (mz, y) = Spectrum(rows);
+            var v0 = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+
+            var masses = new ChargeLadderSearch(v0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 12_228.88) < 1), Is.True, "12,228.9 lost: " + all);
+            Assert.That(masses.Any(x => x > 12_228.88 / 2 - 3 && x < 12_257.58 / 2 + 3), Is.False, "half of cytochrome c: " + all);
+            Assert.That(masses.Any(x => x > 12_228.88 / 3 - 3 && x < 12_257.58 / 3 + 3), Is.False, "a third of cytochrome c: " + all);
+        }
+
+        [Test]
         public void TheSimulatedResolvedFamilyScanKeepsTheOxidisedFormApart()
         {
             // T-sim v1.2 R140000_R2_family_high, scan 18: a proteoform family at 8,748.7 Da with an oxidised form 16.0 Da
