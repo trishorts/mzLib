@@ -939,6 +939,9 @@ namespace MassSpectrometry
                     touched?.Add(i);
                     if (Label(featureCharge[i]) > 0 && Label(featureCharge[i]) != z) continue; // a cluster matches only at its own charge
                     if (IsForm(featureCharge[i]) && Math.Abs(mz[i] - target) * (z + offset) > FormHalfWidth(mass)) continue; // v34
+                    // A5 variant A: a form is one species' charge state at its walk charge, read by a target only there and
+                    // at its own mass; a decoy (charge z + 1/2) reading it at label z has no target mirror.
+                    if (offset != 0 && IsForm(featureCharge[i])) continue;
                     if (claimed != null && claimed[i]) { sawClaimed = true; continue; } // v12: what an accepted species explains is not evidence
                     if (intensity[i] > 0 && (best < 0 || intensity[i] > intensity[best])) best = i;
                 }

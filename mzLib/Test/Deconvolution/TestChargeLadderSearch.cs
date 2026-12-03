@@ -564,6 +564,25 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void AHalfChargeDecoyNeverReadsAFormOfAnUnmixedCluster()
+        {
+            // T-sim v1.2 R140000_R3a_family_high, scan 20: a 40 kDa family on one isotope lattice, unmixed into its forms
+            // (v34). A decoy at label z stands for charge z + 1/2; under v36 one at 40,361.98 Da (label 40) read two forms
+            // walked at charge 40 and counted them as charge-certain, though a target reads a form only at its own charge
+            // and mass. At 140k z 31-50 such decoys were 13 of 24, 92% demoted, and the cell's decoys scored below its
+            // false targets (results/a5_fdr, decoy-feature variants).
+            var (mz, y) = TSimScan("TSim_R140000_R3a_family_high_scan20.tsv");
+            var search = new ChargeLadderSearch(V0);
+            var (_, _, codes) = search.Features(mz, y);
+
+            var decoys = search.Find(mz, y, withDecoys: true).Where(h => h.IsDecoy).ToList();
+
+            var reading = decoys.Where(h => h.Matches.Any(m => (codes[m.PeakIndex] & (1 << 16)) != 0))
+                .Select(h => h.AverageMass.ToString("F2")).ToList();
+            Assert.That(reading, Is.Empty, "decoys reading forms: " + string.Join(", ", reading));
+        }
+
+        [Test]
         public void ALowChargeEnvelopeWithATallBackgroundPeakAmongItsIsotopesKeepsItsCharge()
         {
             // T-sim v1.2 R140000_R1_family_high, scan 4: the base form at z 1, isotopes 0-4 at m/z 2132.26-2136.27 and
