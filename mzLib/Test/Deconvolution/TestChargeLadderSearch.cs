@@ -530,6 +530,23 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ASingleResolvedSpeciesIsReportedOnceNotAgainAFewDaltonsAway()
+        {
+            // T-sim v1.2 R140000_R3a_single_pierce, scan 8: six single species, one of them 31,417.93 Da. Engine v34 gave
+            // it at 31,417.95 (score 7.3e9) and again at 31,422.94 (2.9e7): both read forms of unmixed clusters, 5.0 Da
+            // apart, just outside the 4.8 Da (FormHalfWidth) within which two such series counted as the same. The second
+            // is a false target; at 140k z 31-50 there were 15 like it, and FDP at q 1% read 2.3%.
+            var (mz, y) = TSimScan("TSim_R140000_R3a_single_pierce_scan8.tsv");
+
+            var masses = new ChargeLadderSearch(V0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            // within one averagine FWHM (9.6 Da at 31.4 kDa) of the species
+            Assert.That(masses.Count(x => Math.Abs(x - 31_417.93) < 9.6), Is.EqualTo(1), all);
+            Assert.That(masses.Any(x => Math.Abs(x - 31_417.93) < 1), Is.True, all);
+        }
+
+        [Test]
         public void ALowChargeEnvelopeWithATallBackgroundPeakAmongItsIsotopesKeepsItsCharge()
         {
             // T-sim v1.2 R140000_R1_family_high, scan 4: the base form at z 1, isotopes 0-4 at m/z 2132.26-2136.27 and

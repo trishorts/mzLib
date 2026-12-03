@@ -336,10 +336,13 @@ namespace MassSpectrometry
         /// <summary>An accepted series on the same lattice within the relative tolerance: the same species again. v34: two
         /// series read from forms of unmixed clusters are the same only within <see cref="FormHalfWidth"/>; their masses
         /// come from fitted envelopes, and at 65 kDa a +16 Da form lies within the relative tolerance (19.6 Da) of its base,
-        /// so it was never a contender and its half and third read its forms (T-sim v1.2 R140000_R3b_family_high).</summary>
+        /// so it was never a contender and its half and third read its forms (T-sim v1.2 R140000_R3b_family_high).
+        /// v35: the window is the whole FWHM, the separation the unmixing keeps between forms; two form series closer than
+        /// that are one species read from forms centred a few isotopes apart at different charges. At half of it, 4.8 Da
+        /// at 31 kDa, a single species came out again 5.0 Da away (T-sim v1.2 R140000_R3a_single_pierce scan 8).</summary>
         private bool AlreadyAccepted(List<LadderHypothesis> accepted, LadderHypothesis h) =>
             accepted.Any(a => a.IsDecoy == h.IsDecoy && Math.Abs(a.AverageMass - h.AverageMass) <=
-                (a.FromForms && h.FromForms ? FormHalfWidth(a.AverageMass) : _options.RelativeTolerance * a.AverageMass));
+                (a.FromForms && h.FromForms ? 2 * FormHalfWidth(a.AverageMass) : _options.RelativeTolerance * a.AverageMass));
 
         /// <summary>Half the width of a species' own isotope envelope: 3σ of the averagine mass spread, σ ≈ 0.0232·√M Da.</summary>
         internal static double OwnEnvelopeHalfWidth(double mass) => 3 * 0.0232 * Math.Sqrt(mass);
