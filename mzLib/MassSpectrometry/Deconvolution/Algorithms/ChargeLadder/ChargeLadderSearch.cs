@@ -711,7 +711,10 @@ namespace MassSpectrometry
             double logNull = matches.Count(m => featureCharge[m.PeakIndex] > 0) >= 2
                 ? double.NegativeInfinity
                 : LogNullProbability(mass, zLo, zHi, abstaining, matches.Select(m => intensity[m.PeakIndex]).ToList(), mz, spectrum, offset);
-            int apex = matches[read.IndexOf(read.Max())].Charge;
+            // The reported (apex) charge stays the tallest matched peak's (v29): it sets each report's charge stratum for the
+            // calibrated FDR, which was designed and measured on it, and v27's move to the largest window moved reports
+            // between strata (T-sim v1.2, 17.5k z 11-20: 505 targets on v26, 347 on v27).
+            int apex = matches.MaxBy(m => intensity[m.PeakIndex]).Charge;
             var hypothesis = new LadderHypothesis(mass, zLo, zHi, matches, explained, missing, 0, logNull, apex, decoy, read);
             return hypothesis with { Score = SmoothScore(hypothesis, intensity, abstaining) };
         }

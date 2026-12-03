@@ -124,6 +124,25 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TheApexChargeIsTheTallestMatchedPeaksNotTheLargestWindows()
+        {
+            // The reported charge, the apex, sets each report's charge stratum for the calibrated FDR (CSD A5), which was
+            // designed and measured with the apex at the tallest matched peak. v27 read each charge state as its whole window
+            // for scoring and moved the apex with it, which moved reports between strata (T-sim v1.2, 17.5k z 11-20: 505
+            // targets on v26, 347 on v27). Here z 12 is three lobes whose sum (1.5e6) exceeds the tallest peak (1e6, z 18).
+            double mz12 = (20_000 + 12 * Proton) / 12;
+            var peaks = Series(20_000, 18, 4, 1e6, 10, 28).Where(p => Math.Abs(p.Mz - mz12) > 1e-6).ToList();
+            peaks.Add((mz12, 3e5));
+            peaks.Add((mz12 * (1 - 100e-6), 6e5));
+            peaks.Add((mz12 * (1 + 100e-6), 6e5));
+            var (mz, y) = Spectrum(peaks);
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y).Single(h => Math.Abs(h.AverageMass - 20_000) < 1);
+
+            Assert.That(found.ApexCharge, Is.EqualTo(18));
+        }
+
+        [Test]
         public void ATrueDoubleMassSpeciesBesideTheSeriesIsReported()
         {
             // A real 40 kDa species at half height, with its own (odd and even) charges, overlapping the 20 kDa series.
