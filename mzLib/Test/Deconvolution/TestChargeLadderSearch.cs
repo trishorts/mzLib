@@ -374,6 +374,24 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TheSimulatedLargeFamilyScanGivesTheAcetylatedFormNotItsHalfWhereItsHalfScoresBetter()
+        {
+            // T-sim v1.2 R140000_R3b_family_high, scan 21: a 65 kDa family. On v28 the half of the acetylated form
+            // (65,460.4 Da), 32,729.5 Da at z 11-29, was accepted in round 2 and the acetylated form only in round 3. The half
+            // is its double's even half (median own share 0.003 over 18 charge states), but the double scored 0.44 of it,
+            // below the score fraction v28 also required, so the half stood (140k z 21-30, CSD results/a5_fdr on v28).
+            var (mz, y) = TSimScan("TSim_R140000_R3b_family_high_scan21.tsv");
+            var v0 = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+
+            var masses = new ChargeLadderSearch(v0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 65_460.39) < 3), Is.True, "the acetylated form lost: " + all);
+            Assert.That(masses.Any(x => x > 32_690 && x < 32_760), Is.False, "half of a family member: " + all);
+        }
+
+        [Test]
         public void TheSimulatedResolvedFamilyScanKeepsTheOxidisedFormApart()
         {
             // T-sim v1.2 R140000_R2_family_high, scan 18: a proteoform family at 8,748.7 Da with an oxidised form 16.0 Da

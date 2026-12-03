@@ -249,10 +249,8 @@ namespace MassSpectrometry
         /// A target that wins a round yields to the target at twice its mass when it is that target's even half (CSD engine
         /// v28). The half X of a species M reads exactly M's even charge states (M/(2k) = X/k), so it competes with M on M's
         /// own signal, and where M is not a candidate (the vote can miss it among stronger species) X wins unopposed.
-        /// <para>Two things must hold for X to yield:</para>
+        /// <para>X yields when M is a valid series (null probability and score as for any contender) and:</para>
         /// <list type="bullet">
-        /// <item>M scores at least <see cref="DimerYieldFraction"/> of X, as a decoy's dimer must; with nothing at 2X, M
-        /// predicts odd charge states into empty windows and the smooth score charges it for them.</item>
         /// <item>X carries little of its own: at each of X's charge states k, the share of its intensity above M's envelope
         /// there (the geometric mean of M's odd neighbours 2k − 1 and 2k + 1) has a median under
         /// <see cref="HalfOwnShare"/>, over at least three such charge states. A half has a share near 0: its peaks are M's
@@ -260,7 +258,16 @@ namespace MassSpectrometry
         /// state: 0.60-0.84 in this class's monomer-and-dimer tests (T-sim trap scans at 17.5k and 140k, a dimer at half the
         /// monomer's height). Score alone cannot tell them apart: there the dimer reaches 0.07-0.73 of the monomer's score,
         /// the halves' parents 0.51 and 1.9.</item>
+        /// <item>v30: the test covers X. Of X's charge states inside M's charge range, at least half
+        /// (<see cref="HalfCoverage"/>) have both of M's odd neighbours matched. A half sits on M's even charge states
+        /// throughout M's range, so M's odd neighbours are there; a species beside a phantom double sees odd neighbours only
+        /// where other species' peaks happen to fall (T-sim v1.2 R17500_R3a_mix_pierce scan 28: halves 8 of 12 and 10 of 15;
+        /// mix_6 beside the 84 kDa phantom at twice its mass, 4 of about 50).</item>
         /// </list>
+        /// <para>v30 replaces v28's other condition, that M score at least <see cref="DimerYieldFraction"/> of X as a decoy's
+        /// dimer must. It kept halves whose parent fits worse over a wider charge range (R140000_R3b_family_high scan 21: the
+        /// acetylated form's half, share 0.003 over 18 of 18 charge states, its parent at 0.44 of its score), and it was what
+        /// kept mix_6 from the phantom, which the coverage now does (the phantom scored 0.34 of mix_6).</para>
         /// Without this, a half accepted first claimed M's even charge states; with decoys on, its mirror decoy (M's odd
         /// charge states) then yielded to M by the dimer rule, and the false half stood with no decoy (T-sim v1.2 on v26:
         /// 15 of the 33 half-mass false targets at 17.5k z 11-20 and 140k z 21-30; R17500_R3a_mix_pierce scan 28).
@@ -282,13 +289,18 @@ namespace MassSpectrometry
             }
             foreach (var h in pool)
                 if (!h.IsDecoy && WithinOwnEnvelope(h.AverageMass, twice) && (parent == null || h.Score > parent.Score)) parent = h;
-            if (parent == null || parent.Score < DimerYieldFraction * best.Score || AlreadyAccepted(accepted, parent)) return best;
+            if (parent == null || AlreadyAccepted(accepted, parent)) return best;
             var parentAt = Readings(parent, residual);
             var shares = new List<double>();
+            int inside = 0;
             foreach (var (z, y) in Readings(best, residual))
+            {
+                if (2 * z - 1 < parent.MinCharge || 2 * z + 1 > parent.MaxCharge) continue;
+                inside++;
                 if (y > 0 && parentAt.TryGetValue(2 * z - 1, out var below) && parentAt.TryGetValue(2 * z + 1, out var above))
                     shares.Add(1 - Math.Sqrt(below * above) / y);
-            if (shares.Count < 3) return best;
+            }
+            if (shares.Count < 3 || shares.Count < HalfCoverage * inside) return best;
             shares.Sort();
             double median = shares.Count % 2 == 1 ? shares[shares.Count / 2] : 0.5 * (shares[shares.Count / 2 - 1] + shares[shares.Count / 2]);
             return median < HalfOwnShare ? parent : best;
@@ -297,6 +309,11 @@ namespace MassSpectrometry
         /// <summary>The share of its own a winning target needs at its charge states, above its double's envelope, to keep its
         /// place: about 0 for a half, most of its intensity for a species beside a weaker double, so the midpoint.</summary>
         internal const double HalfOwnShare = 0.5;
+
+        /// <summary>The share of a winning target's charge states inside its double's range at which both of the double's
+        /// odd neighbours must be matched before it can be the double's half (v30): about all for a half, few for a species
+        /// beside a phantom double, so the midpoint.</summary>
+        internal const double HalfCoverage = 0.5;
 
         /// <summary>Each match's intensity as the refinement read it (v27: its window's), by charge.</summary>
         private static Dictionary<int, double> Readings(LadderHypothesis h, double[] intensity) =>
