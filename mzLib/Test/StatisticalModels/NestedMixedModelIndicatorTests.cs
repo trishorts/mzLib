@@ -176,6 +176,7 @@ public class NestedMixedModelIndicatorTests
                 Assert.That(fast.TermLeftOutAtWithinLevelDf[f], Is.EqualTo(dense.TermLeftOutAtWithinLevelDf[f]), $"feature {f}: term left out");
                 Assert.That(fast.RobustApplied[f], Is.EqualTo(dense.RobustApplied[f]), $"feature {f}: reweighted");
                 Assert.That(fast.RobustDegenerate[f], Is.EqualTo(dense.RobustDegenerate[f]), $"feature {f}: degenerate point");
+                Assert.That(fast.RobustAtNoiseFloor[f], Is.EqualTo(dense.RobustAtNoiseFloor[f]), $"feature {f}: at its noise floor");
             }
             int rounds = Math.Abs(fast.RobustIterations[f] - dense.RobustIterations[f]);
             That(rounds, 1, $"feature {f}: robust rounds");
@@ -372,6 +373,7 @@ public class NestedMixedModelIndicatorTests
         Assert.That(fast.RobustConverged[0], Is.EqualTo(dense.RobustConverged[0]), "settled");
         Assert.That(fast.RobustDegenerate[0], Is.EqualTo(dense.RobustDegenerate[0]), "degenerate point");
         Assert.That(fast.RobustFellBack[0], Is.EqualTo(dense.RobustFellBack[0]), "fell back");
+        Assert.That(fast.RobustAtNoiseFloor[0], Is.EqualTo(dense.RobustAtNoiseFloor[0]), "at its noise floor");
         var largest = Compare(fast, dense, 1, assert: false, common);
         if (dense.RobustFellBack[0] != true) Assert.That(largest.Rounds, Is.LessThanOrEqualTo(1), "robust rounds");
         Assert.That(largest.Coefficient, Is.LessThanOrEqualTo(1e-7), "coefficients");
@@ -379,6 +381,48 @@ public class NestedMixedModelIndicatorTests
         Assert.That(largest.Unscaled, Is.LessThanOrEqualTo(1e-4), "unscaled covariance");
         Assert.That(largest.Df, Is.LessThanOrEqualTo(1e-4), "Satterthwaite df");
         TestContext.Out.WriteLine($"ROBUSTSTAB	{feature}	fast vs dense: {largest}");
+    }
+
+    /// <summary>
+    /// ROBUSTSTAB's noise-floor rule (ruled 2026-12-02) on the indicator path: SIM1884 (<c>robuststab_SIM1884.tsv</c>), whose
+    /// weights stall at a floor of 1e-7 to 7e-7 per round, above the 1e-8 test, settles on both paths in each of
+    /// RobustStabilityTests' four row orders, with every other decision identical and its numbers within the limits above.
+    /// Which test settles it is rounding's choice, between the paths as between row orders: a round that dips below 1e-8
+    /// before the limit, or else the noise floor at the limit. So its rounds and <see cref="NestedMixedModelFit.RobustAtNoiseFloor"/>
+    /// are not compared between the paths (in the written order the fast path settles at round 877 and the dense at its floor;
+    /// reversed, the other way round); each path must be at its noise floor exactly when it reached the limit.
+    /// </summary>
+    [TestCase("written")]
+    [TestCase("reversed")]
+    [TestCase("perm1")]
+    [TestCase("perm2")]
+    public void OnAFitAtItsNoiseFloorTheIndicatorPathSettlesAsTheDenseYardstickDoes(string order)
+    {
+        var (problem, common) = RobustStabilityTests.Load("SIM1884", order);
+        var names = Enumerable.Range(0, common).Select(j => "c" + j).ToList();
+        var fast = NestedMixedModel.Fit(new[] { problem }, names, 1, true, RoundLimit, estimableRandomTermsOnly: true);
+        var dense = NestedMixedModel.Fit(new[] { problem }, names, 1, true, RoundLimit, estimableRandomTermsOnly: true,
+            denseYardstick: true);
+        Assert.That(fast.IndicatorPathValues[0], Is.True, "the fast fit takes the indicator path");
+        foreach (var (fit, path) in new[] { (fast, "fast"), (dense, "dense") })
+        {
+            Assert.That(fit.Status[0], Is.EqualTo(FeatureFitStatus.Fitted), path);
+            Assert.That(fit.RobustApplied[0], Is.True, path + ": reweighted");
+            Assert.That(fit.RobustConverged[0], Is.True, path + ": settled");
+            Assert.That(fit.RobustFellBack[0], Is.False, path + ": fell back");
+            Assert.That(fit.RobustDegenerate[0], Is.False, path + ": degenerate point");
+            Assert.That(fit.RobustAtNoiseFloor[0], Is.EqualTo(fit.RobustIterations[0] == RoundLimit), path + ": at its noise floor");
+        }
+        Assert.That(fast.Structure[0], Is.EqualTo(dense.Structure[0]), "random structure");
+        Assert.That(fast.WithinLevelDf[0], Is.EqualTo(dense.WithinLevelDf[0]), "within-level df");
+        Assert.That(fast.TermLeftOutAtWithinLevelDf[0], Is.EqualTo(dense.TermLeftOutAtWithinLevelDf[0]), "term left out");
+        var largest = Compare(fast, dense, 1, assert: false, common);
+        Assert.That(largest.Coefficient, Is.LessThanOrEqualTo(1e-7), "coefficients");
+        Assert.That(largest.Sigma2, Is.LessThanOrEqualTo(1e-4), "sigma2");
+        Assert.That(largest.Unscaled, Is.LessThanOrEqualTo(1e-4), "unscaled covariance");
+        Assert.That(largest.Df, Is.LessThanOrEqualTo(1e-4), "Satterthwaite df");
+        TestContext.Out.WriteLine($"ROBUSTSTAB\tSIM1884 {order}\tfast {fast.RobustIterations[0]} rounds (floor {fast.RobustAtNoiseFloor[0]}), " +
+            $"dense {dense.RobustIterations[0]} (floor {dense.RobustAtNoiseFloor[0]})\tfast vs dense: {largest}");
     }
 
     [Explicit("The robust dense yardstick on 400 peptides takes minutes; run by hand, reported in the PR.")]
