@@ -129,6 +129,7 @@ namespace MassSpectrometry
             for (int round = 0; round < MaxSpecies; round++)
             {
                 LadderHypothesis? best = null;
+                var pool = new List<LadderHypothesis>();
                 for (int c = 0; c < candidates.Count; c++)
                 {
                     if (dirty[c])
@@ -140,10 +141,12 @@ namespace MassSpectrometry
                     var h = cached[c];
                     if (h == null || h.LogNullProbability > maxLog || h.Score <= 0) continue;
                     if (AlreadyAccepted(accepted, h)) continue;
+                    pool.Add(h);
                     if (best == null || h.Score > best.Score) best = h;
                 }
                 if (best == null) break;
                 best = PreferDimerTarget(best, mz, residual, intensity, fz, claimed, accepted, maxLog);
+                best = PreferParentOfHalf(best, pool, mz, residual, intensity, fz, claimed, accepted, maxLog);
                 accepted.Add(best);
                 var changed = Subtract(best, mz, intensity, residual, fz, claimed);
                 for (int c = 0; c < candidates.Count; c++)
@@ -242,6 +245,63 @@ namespace MassSpectrometry
         /// real dimer whose even charges abstain, about 0 for chance, so the midpoint.</summary>
         internal const double DimerYieldFraction = 0.5;
 
+        /// <summary>
+        /// A target that wins a round yields to the target at twice its mass when it is that target's even half (CSD engine
+        /// v28). The half X of a species M reads exactly M's even charge states (M/(2k) = X/k), so it competes with M on M's
+        /// own signal, and where M is not a candidate (the vote can miss it among stronger species) X wins unopposed.
+        /// <para>Two things must hold for X to yield:</para>
+        /// <list type="bullet">
+        /// <item>M scores at least <see cref="DimerYieldFraction"/> of X, as a decoy's dimer must; with nothing at 2X, M
+        /// predicts odd charge states into empty windows and the smooth score charges it for them.</item>
+        /// <item>X carries little of its own: at each of X's charge states k, the share of its intensity above M's envelope
+        /// there (the geometric mean of M's odd neighbours 2k − 1 and 2k + 1) has a median under
+        /// <see cref="HalfOwnShare"/>, over at least three such charge states. A half has a share near 0: its peaks are M's
+        /// envelope (scan 28: 0.003 and 0.004). A monomer beside its true dimer keeps monomer ÷ (monomer + dimer) per charge
+        /// state: 0.60-0.84 in this class's monomer-and-dimer tests (T-sim trap scans at 17.5k and 140k, a dimer at half the
+        /// monomer's height). Score alone cannot tell them apart: there the dimer reaches 0.07-0.73 of the monomer's score,
+        /// the halves' parents 0.51 and 1.9.</item>
+        /// </list>
+        /// Without this, a half accepted first claimed M's even charge states; with decoys on, its mirror decoy (M's odd
+        /// charge states) then yielded to M by the dimer rule, and the false half stood with no decoy (T-sim v1.2 on v26:
+        /// 15 of the 33 half-mass false targets at 17.5k z 11-20 and 140k z 21-30; R17500_R3a_mix_pierce scan 28).
+        /// </summary>
+        /// <param name="pool">This round's refined contenders. M is the best-scoring of the refinements started at 2X and at
+        /// either end of its relative tolerance, and of any target contender within M's own envelope: X's mass error doubles in
+        /// M, and a refinement keeps to the nearest of M's fixed points (scan 28: mix_7 refines to 35,028.55 Da from twice its
+        /// half and to 35,034.70, its true mass and the better score, from 2X(1 + tolerance)).</param>
+        private LadderHypothesis PreferParentOfHalf(LadderHypothesis best, List<LadderHypothesis> pool, double[] mz, double[] residual,
+            double[] intensity, int[] featureCharge, bool[] claimed, List<LadderHypothesis> accepted, double maxLog)
+        {
+            if (best.IsDecoy || 2 * best.AverageMass > _options.SearchMaxMass) return best;
+            double twice = 2 * best.AverageMass;
+            LadderHypothesis? parent = null;
+            foreach (double start in new[] { twice, twice * (1 - _options.RelativeTolerance), twice * (1 + _options.RelativeTolerance) })
+            {
+                var h = Refine(start, mz, residual, intensity, featureCharge, claimed, null, false);
+                if (h != null && h.LogNullProbability <= maxLog && h.Score > 0 && (parent == null || h.Score > parent.Score)) parent = h;
+            }
+            foreach (var h in pool)
+                if (!h.IsDecoy && WithinOwnEnvelope(h.AverageMass, twice) && (parent == null || h.Score > parent.Score)) parent = h;
+            if (parent == null || parent.Score < DimerYieldFraction * best.Score || AlreadyAccepted(accepted, parent)) return best;
+            var parentAt = Readings(parent, residual);
+            var shares = new List<double>();
+            foreach (var (z, y) in Readings(best, residual))
+                if (y > 0 && parentAt.TryGetValue(2 * z - 1, out var below) && parentAt.TryGetValue(2 * z + 1, out var above))
+                    shares.Add(1 - Math.Sqrt(below * above) / y);
+            if (shares.Count < 3) return best;
+            shares.Sort();
+            double median = shares.Count % 2 == 1 ? shares[shares.Count / 2] : 0.5 * (shares[shares.Count / 2 - 1] + shares[shares.Count / 2]);
+            return median < HalfOwnShare ? parent : best;
+        }
+
+        /// <summary>The share of its own a winning target needs at its charge states, above its double's envelope, to keep its
+        /// place: about 0 for a half, most of its intensity for a species beside a weaker double, so the midpoint.</summary>
+        internal const double HalfOwnShare = 0.5;
+
+        /// <summary>Each match's intensity as the refinement read it (v27: its window's), by charge.</summary>
+        private static Dictionary<int, double> Readings(LadderHypothesis h, double[] intensity) =>
+            h.Matches.Select((m, k) => (m.Charge, Y: h.ChargeIntensities?[k] ?? intensity[m.PeakIndex])).ToDictionary(p => p.Charge, p => p.Y);
+
         /// <summary>An accepted series on the same lattice within the relative tolerance: the same species again.</summary>
         private bool AlreadyAccepted(List<LadderHypothesis> accepted, LadderHypothesis h) =>
             accepted.Any(a => a.IsDecoy == h.IsDecoy && Math.Abs(a.AverageMass - h.AverageMass) <= _options.RelativeTolerance * a.AverageMass);
@@ -284,19 +344,20 @@ namespace MassSpectrometry
             for (int round = 0; round < MaxSpecies; round++)
             {
                 LadderHypothesis? best = null;
-                var contenders = trace == null ? null : new List<LadderHypothesis>();
+                var contenders = new List<LadderHypothesis>();
                 foreach (var m in candidates)
                 {
                     var h = Refine(m.Mass, mz, residual, intensity, fz, claimed, null, m.Decoy);
                     if (h == null || h.LogNullProbability > maxLog || h.Score <= 0) continue;
                     if (AlreadyAccepted(accepted, h)) continue;
-                    contenders?.Add(h);
+                    contenders.Add(h);
                     if (best == null || h.Score > best.Score) best = h;
                 }
                 if (best == null) break;
                 best = PreferDimerTarget(best, mz, residual, intensity, fz, claimed, accepted, maxLog);
+                best = PreferParentOfHalf(best, contenders, mz, residual, intensity, fz, claimed, accepted, maxLog);
                 accepted.Add(best);
-                trace?.Add((best, contenders!.OrderByDescending(c => c.Score).Take(6).ToList()));
+                trace?.Add((best, contenders.OrderByDescending(c => c.Score).Take(6).ToList()));
                 Subtract(best, mz, intensity, residual, fz, claimed);
                 candidates.AddRange(NewCandidates(candidates, accepted, mz, residual, intensity, fz, claimed, withDecoys));
             }
@@ -374,14 +435,17 @@ namespace MassSpectrometry
                 for (int round = 0; round < afterRounds; round++)
                 {
                     LadderHypothesis? best = null;
+                    var pool = new List<LadderHypothesis>();
                     foreach (var m in candidates)
                     {
                         var c0 = Refine(m.Mass, fmz, fy, spectrum, fz, claimed, null, m.Decoy);
                         if (c0 == null || c0.LogNullProbability > maxLog || c0.Score <= 0) continue;
                         if (AlreadyAccepted(accepted, c0)) continue;
+                        pool.Add(c0);
                         if (best == null || c0.Score > best.Score) best = c0;
                     }
                     if (best == null) break;
+                    best = PreferParentOfHalf(best, pool, fmz, fy, spectrum, fz, claimed, accepted, maxLog);
                     accepted.Add(best);
                     Subtract(best, fmz, spectrum, fy, fz, claimed);
                     candidates.AddRange(NewCandidates(candidates, accepted, fmz, fy, spectrum, fz, claimed, false));

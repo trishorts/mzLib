@@ -313,6 +313,28 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TheSimulatedUnresolvedMixScanReportsNoHalfOfASpecies()
+        {
+            // T-sim v1.2 R17500_R3a_mix_pierce, scan 28: eight 30-50 kDa species, unresolved at R 17,500. Through v26 the
+            // halves of mix_2 (44,591.2 Da) and mix_7 (35,034.7 Da) outscored their parents and were accepted first, at
+            // 22,299.9 and 17,513.2 Da; each reads its parent's even charge states. With decoys on, each half's mirror (the
+            // parent's odd charge states) then yielded to the parent by the dimer rule, so the false halves kept no decoy
+            // (CSD results/a5_fdr, 17.5k z 11-20 on v26). Reading whole windows (v27) does not help here: mix_7 is never a
+            // candidate (the vote misses it among stronger species), and mix_2 (apex S/N 0.7) scores half what its half does.
+            var (mz, y) = TSimScan("TSim_R17500_R3a_mix_pierce_scan28.tsv");
+            var v0 = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6);
+
+            var masses = new ChargeLadderSearch(v0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 35_034.70) < 3), Is.True, "mix_7 lost: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 41_995.90) < 3), Is.True, "mix_6 lost: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 35_034.70 / 2) < 10), Is.False, "half of mix_7: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 44_591.23 / 2) < 10), Is.False, "half of mix_2: " + all);
+        }
+
+        [Test]
         public void TheSimulatedResolvedMixScanReportsNoHalfOfItsLargestSpecies()
         {
             // T-sim v1.2 R140000_R3a_mix_pierce, scan 24. Through v26 the half of mix_6 (41,995.9 Da, two thirds of the
