@@ -469,6 +469,22 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void InADenseForestChanceClustersDoNotMakeAThirdOfAProteinCertain()
+        {
+            // PXD059108 SunLab run 1, scan 1432 (CE-MS of the Pierce standard; opened at G2): 11,437 centroids, about 28 per
+            // Th near m/z 945. A walk at z 24 (steps of 0.042 Th) finds a peak within 10 ppm at each step about 40% of the
+            // time by chance, so "resolved clusters" formed at z 24 and z 28 from unrelated peaks. Two charge-certain clusters
+            // make a series certain (v4), so a third of Exo Klenow (22,667 Da) stood with lnP0 = -inf and was reported (score
+            // 2.8e8), while Klenow itself (68,002.5 Da, score 6.2e8) failed the chance test in so dense a scan.
+            var (mz, y) = TSimScan("PXD059108_SunLab1_scan1432.tsv");
+
+            var masses = new ChargeLadderSearch(V0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 22_667) < 10), Is.False, "a third of Exo Klenow: " + all);
+        }
+
+        [Test]
         public void ResolvedIsotopesGiveTheMonoisotopicMassFromTheTallestIsotope()
         {
             // T-sim v1.3 R140000_R2_single_high, scan 15: at 140k a 5 kDa species' isotopes are resolved. v38 stated its

@@ -1180,6 +1180,30 @@ namespace MassSpectrometry
         /// </summary>
         internal const int MinSuperposedCharges = 2;
 
+        /// <summary>The largest chance probability a walked cluster may have and still be a cluster (CSD engine v43).</summary>
+        internal const double MaxChanceClusterProbability = 1e-3;
+
+        /// <summary>
+        /// Whether a walked cluster is what chance gives at its local peak density (CSD engine v43). Each step of the walk
+        /// takes a peak within tolerance t of its target; peaks at density ρ (per Th, within ± 1 Th of the cluster, its own
+        /// members left out) put one there with probability p = 1 − exp(−2ρt), so n members in a row arise by chance with
+        /// probability p^(n−1). Above <see cref="MaxChanceClusterProbability"/> the cluster is not made: its peaks stay single
+        /// and charge-unknown. In a dense CE-MS scan (PXD059108 SunLab run 1, scan 1432: 28 peaks per Th near m/z 945, p ≈
+        /// 0.4 at z 24) chance clusters fixed wrong charges and, two of them, made a third of Exo Klenow certain (v4); in
+        /// sparse spectra p is a few percent and real clusters stand.
+        /// </summary>
+        private static bool IsChanceCluster(List<int> members, int z, double[] mz, double[] intensity, double configuredTol)
+        {
+            double centre = members.Average(j => mz[j]);
+            double d = 1.00335483507 / z, tol = Math.Min(configuredTol, d / 3);
+            var own = members.ToHashSet();
+            int count = 0;
+            for (int i = LowerBound(mz, centre - 1); i < mz.Length && mz[i] <= centre + 1; i++)
+                if (intensity[i] > 0 && !own.Contains(i)) count++;
+            double p = 1 - Math.Exp(-(count / 2.0) * 2 * tol);
+            return Math.Pow(p, members.Count - 1) > MaxChanceClusterProbability;
+        }
+
         /// <summary>How far below the walked charge the members' fitted charge may fall with the charge still kept on the
         /// cluster (CSD engine v38): a quarter, half of the walk's own limit (0.5).</summary>
         internal const double CompressedChargeMargin = 0.25;
@@ -1310,6 +1334,8 @@ namespace MassSpectrometry
                 // v6: every other (or every third) isotope of a higher charge also walks as a cluster; it is not made.
                 if (HasPeaksBetweenIsotopes(best, spacing / bestZ, mz, intensity)) continue;
                 if (IsOnAFinerLattice(best, bestZ, mz, intensity)) continue;
+                // v43: in a dense forest every step of a walk finds a peak by chance; such a cluster is no cluster.
+                if (IsChanceCluster(best, bestZ, mz, intensity, configuredTol)) continue;
                 // v22: two envelopes on one isotope lattice, joined by their tails, are two species; keep the starting one.
                 (best, bestSteps) = SeparateJoinedEnvelopes(best, bestSteps!, bestZ, mz, intensity);
                 foreach (int j in best) assigned[j] = true;
