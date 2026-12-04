@@ -20,6 +20,7 @@ public sealed class ForwardModel
     private readonly int _maxCharge;
     private readonly IPeakWidthModel _widthModel;
     private readonly ChargeStateCoalescence? _coalescence;
+    private readonly IonSampling? _ionSampling;
 
     // Per species, per charge (index z − minCharge): the coalesced peak (μ, σ) when coalescence applies, else null.
     private readonly (double Mu, double Sigma)?[][] _coalescedPeaks;
@@ -27,9 +28,12 @@ public sealed class ForwardModel
     /// <param name="coalescence">When given, charge states whose isotopologues merge under the instrument width are
     /// rendered as one peak at the envelope mean (<see cref="ChargeStateCoalescence"/>); otherwise, and for every other
     /// charge state, the isotopologue sum is used.</param>
+    /// <param name="ionSampling">When given, <see cref="Rasterize"/> draws each scan's charge states from whole ions
+    /// (<see cref="IonSampling"/>); <see cref="Evaluate"/> stays the expectation.</param>
     public ForwardModel(IEnumerable<ProteoformModel> proteoforms, int minCharge, int maxCharge, IPeakWidthModel widthModel,
-        ChargeStateCoalescence? coalescence = null)
+        ChargeStateCoalescence? coalescence = null, IonSampling? ionSampling = null)
     {
+        _ionSampling = ionSampling;
         if (minCharge < 1 || maxCharge < minCharge)
             throw new ArgumentException("Charge range must satisfy 1 ≤ minCharge ≤ maxCharge.");
 
@@ -143,6 +147,12 @@ public sealed class ForwardModel
                 if (span <= 0)
                     continue;
 
+                if (_ionSampling is { } sampling)
+                {
+                    RasterizeSampled(result, sampling, p, kernel, z, fz, coalesced, rtScaledAbundances, mzGrid, start, span);
+                    continue;
+                }
+
                 if (kernelValues.Length < span)
                     kernelValues = new double[span];
 
@@ -163,6 +173,40 @@ public sealed class ForwardModel
             }
         }
         return result;
+    }
+
+    /// <summary>One (species, charge) drawn from whole ions in every scan: each isotopologue line holds
+    /// n ~ Poisson(k · expected area) ions and is drawn at n/k; a coalesced charge state keeps its one peak, scaled to a
+    /// Poisson total.</summary>
+    private void RasterizeSampled(double[,] result, IonSampling sampling, int species, IsotopeEnvelopeKernel kernel, int z,
+        double fz, (double Mu, double Sigma)? coalesced, double[] rtScaledAbundances, double[] mzGrid, int start, int span)
+    {
+        double k = sampling.IonsPerUnitIntensity;
+        var weights = new double[kernel.IsotopologueCount];
+        for (int s = 0; s < rtScaledAbundances.Length; s++)
+        {
+            double weight = rtScaledAbundances[s] * fz;
+            if (rtScaledAbundances[s] <= MinimumContributionWeight || weight <= MinimumContributionWeight)
+                continue;
+            var rng = sampling.StreamFor(species, z, s);
+            if (coalesced is { } c)
+            {
+                double total = IonSampling.Poisson(rng, k * weight) / k;
+                if (total == 0) continue;
+                for (int b = 0; b < span; b++)
+                    result[s, start + b] += total * ChargeStateCoalescence.Evaluate(mzGrid[start + b], c.Mu, c.Sigma);
+                continue;
+            }
+            bool any = false;
+            for (int i = 0; i < weights.Length; i++)
+            {
+                weights[i] = IonSampling.Poisson(rng, k * weight * kernel.Intensity(i)) / k;
+                any |= weights[i] > 0;
+            }
+            if (!any) continue;
+            for (int b = 0; b < span; b++)
+                result[s, start + b] += kernel.Evaluate(mzGrid[start + b], z, _widthModel, weights);
+        }
     }
 
     private static int LowerBound(double[] values, double target)

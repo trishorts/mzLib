@@ -38,9 +38,11 @@ public static class ProfileCentroider
     /// <param name="coalescence">Optional: render isotopically unresolved charge states as one peak at the envelope
     /// mean, with a width scale from data (<see cref="ChargeStateCoalescence"/>). Labels use the same rendering.</param>
     /// <param name="mzWindow">Optional scan window; the profile, and so the picked peaks, stay inside it.</param>
+    /// <param name="ionSampling">Optional: draw each scan's charge states from whole ions (<see cref="IonSampling"/>).
+    /// Labels still give each (species, charge) its expected share at the picked m/z.</param>
     public static PickedSimulation SimulatePicked(IReadOnlyList<ProteoformModel> proteoforms, int minCharge, int maxCharge,
         IPeakWidthModel widthModel, double[] scanTimes, int pointsPerSigma = 5, ChargeStateCoalescence? coalescence = null,
-        MzRange? mzWindow = null)
+        MzRange? mzWindow = null, IonSampling? ionSampling = null)
     {
         ArgumentNullException.ThrowIfNull(proteoforms);
         ArgumentNullException.ThrowIfNull(widthModel);
@@ -48,7 +50,7 @@ public static class ProfileCentroider
             throw new ArgumentOutOfRangeException(nameof(pointsPerSigma), "At least 3 profile points per sigma are needed to place an apex.");
 
         var profile = new GridRasterizer().Rasterize(proteoforms, minCharge, maxCharge, widthModel, scanTimes, pointsPerSigma,
-            coalescence: coalescence, mzWindow: mzWindow);
+            coalescence: coalescence, mzWindow: mzWindow, ionSampling: ionSampling);
         double[] mz = profile.MzGrid;
         var window = new MzRange(mz[0], mz[^1]);
         var kernels = proteoforms.Select(p => new IsotopeEnvelopeKernel(p.MonoisotopicMass)).ToArray();

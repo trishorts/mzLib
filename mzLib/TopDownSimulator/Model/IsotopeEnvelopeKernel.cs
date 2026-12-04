@@ -134,6 +134,33 @@ public sealed class IsotopeEnvelopeKernel
     }
 
     /// <summary>
+    /// As <see cref="Evaluate(double, int, IPeakWidthModel)"/>, with <paramref name="weights"/> (one per isotopologue, in
+    /// this kernel's ascending-mass order) in place of the envelope's normalized intensities: one scan's drawn ions.
+    /// </summary>
+    public double Evaluate(double mz, int charge, IPeakWidthModel widthModel, double[] weights)
+    {
+        if (widthModel is null)
+            throw new ArgumentNullException(nameof(widthModel));
+        if (weights is null || weights.Length != _normalizedIntensities.Length)
+            throw new ArgumentException("One weight per isotopologue is required.", nameof(weights));
+
+        double[] centroids = CachedCentroidMzs(charge);
+        var widths = GetChargeWidths(charge, widthModel);
+        double window = EvaluationWindowInSigmas * widths.MaxSigma;
+        int start = LowerBound(centroids, mz - window);
+        int endExclusive = UpperBound(centroids, mz + window);
+
+        double sum = 0;
+        for (int i = start; i < endExclusive; i++)
+        {
+            if (weights[i] == 0) continue;
+            double d = mz - centroids[i];
+            sum += weights[i] * widths.Norms[i] * Math.Exp(-d * d * widths.Inv2Sigma2[i]);
+        }
+        return sum;
+    }
+
+    /// <summary>
     /// Convenience overload for a width that does not vary with m/z. Allocates a
     /// <see cref="ConstantPeakWidth"/> per call, so prefer the model overload on hot paths.
     /// </summary>
