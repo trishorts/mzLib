@@ -469,6 +469,17 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TempTraceFamily65()
+        {
+            var (mz, y) = TSimScan("TSim_R35000_R3b_family_high_scan17.tsv");
+            var trace = new List<(LadderHypothesis Accepted, List<LadderHypothesis> Contenders)>();
+            new ChargeLadderSearch(V0).FindWithoutCache(mz, y, trace);
+            foreach (var (a, c) in trace)
+                Console.WriteLine($"ACCEPT {a.AverageMass:F2} z{a.MinCharge}-{a.MaxCharge} n{a.Matches.Count} score {a.Score:G3} | " +
+                    string.Join("; ", c.Take(5).Select(h => $"{h.AverageMass:F2} n{h.Matches.Count} {h.Score:G3}")));
+        }
+
+        [Test]
         public void TwoFormsInEveryMergedWindowAreTwoSpeciesNotTheirBlend()
         {
             // T-sim v1.3 holdout R17500_R3a_family_high, scan 15 (opened at G2): a 45,347.3 Da base and its +16 Da oxidised

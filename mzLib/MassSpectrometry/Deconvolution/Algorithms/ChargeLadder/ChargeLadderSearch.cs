@@ -40,10 +40,12 @@ namespace MassSpectrometry
     /// <param name="ChargeIntensities">Each match's intensity (in match order): the summed intensity of every usable peak in
     /// its charge window, as the refinement read it (CSD engine v27). Null: the matched peak's own intensity.</param>
     /// <param name="FormCharges">How many of its charge states it read from forms of unmixed clusters (CSD engine v34, v36).</param>
+    /// <param name="SecondSpeciesMass">The mass of a second species its windows held at one offset, which its reading left
+    /// alone (CSD engine v40); once it is accepted, that mass is a candidate of its own.</param>
     internal sealed record LadderHypothesis(double AverageMass, int MinCharge, int MaxCharge,
         IReadOnlyList<(int Charge, int PeakIndex)> Matches, double ExplainedIntensity, int MissingInteriorCharges, double Score,
         double LogNullProbability, int ApexCharge = 0, bool IsDecoy = false, IReadOnlyList<double>? ChargeIntensities = null,
-        int FormCharges = 0)
+        int FormCharges = 0, double? SecondSpeciesMass = null)
     {
         /// <summary>Whether it read any form of an unmixed cluster (CSD engine v34).</summary>
         public bool FromForms => FormCharges > 0;
@@ -211,6 +213,10 @@ namespace MassSpectrometry
                         fresh.Add(new Candidate(m, decoy));
                 }
             }
+            // v40: the species a split left behind shares the accepted one's vote bin, so no re-vote maximum is its own; its
+            // mass is a candidate directly.
+            if (latest.SecondSpeciesMass is double other && !existing.Concat(fresh).Any(c => c.Decoy == latest.IsDecoy && Math.Abs(c.Mass - other) <= 1e-6 * other))
+                fresh.Add(new Candidate(other, latest.IsDecoy));
             return fresh;
         }
 
@@ -769,7 +775,8 @@ namespace MassSpectrometry
             // window at 45 kDa) read as their blend; this one is read from its own peaks, the other left for its own series.
             if (windowTolerance is null && !decoy
                 && SecondSpecies(mass, matches, offset, mz, intensity, featureCharge, claimed) is { } split)
-                return Refine(split.OwnMass, mz, intensity, spectrum, featureCharge, claimed, touched, decoy, split.HalfGap / split.OwnMass);
+                return Refine(split.OwnMass, mz, intensity, spectrum, featureCharge, claimed, touched, decoy, split.HalfGap / split.OwnMass)
+                    is { } own ? own with { SecondSpeciesMass = split.OtherMass } : null;
 
             int zLo = matches.Min(m => m.Charge), zHi = matches.Max(m => m.Charge);
             var abstaining = new HashSet<int>();
@@ -864,8 +871,11 @@ namespace MassSpectrometry
         /// of one merged charge state stay one species.</summary>
         internal const double SecondSpeciesGapInSpreads = 4;
 
-        /// <summary>The smallest gap (Da) between two species in one series' windows (v40).</summary>
-        internal const double SecondSpeciesMinGapDa = 3;
+        /// <summary>The smallest gap between two species in one series' windows, in averagine envelope FWHMs at its mass (v40).
+        /// A merged charge state's lobes come from its own ions, all within its envelope, so they lie within about one
+        /// envelope width of each other (thioredoxin z 10 on an Exploris 240: two lobes 6 Da apart at 20 kDa, 0.8 of the
+        /// width); species further apart cannot be one envelope's lobes (a base and its +16 Da form at 45 kDa: 1.4).</summary>
+        internal const double SecondSpeciesMinGapInEnvelopeWidths = 1;
 
         /// <summary>
         /// Whether a series' windows hold two species at one mass offset (CSD engine v40). Every usable peak in every matched
@@ -877,7 +887,7 @@ namespace MassSpectrometry
         /// Lobes of one merged charge state scatter at random from charge to charge; a second species sits at the same
         /// mass in every window.
         /// </summary>
-        private (double OwnMass, double HalfGap)? SecondSpecies(double mass, List<(int Charge, int PeakIndex)> matches, double offset,
+        private (double OwnMass, double HalfGap, double OtherMass)? SecondSpecies(double mass, List<(int Charge, int PeakIndex)> matches, double offset,
             double[] mz, double[] intensity, int[] featureCharge, bool[]? claimed)
         {
             var points = new List<(double Mass, double Weight, int Charge)>();
@@ -920,10 +930,10 @@ namespace MassSpectrometry
             double weight1 = points.Where((_, k) => !second[k]).Sum(p => p.Weight), weight2 = points.Where((_, k) => second[k]).Sum(p => p.Weight);
             int windows1 = points.Where((_, k) => !second[k]).Select(p => p.Charge).Distinct().Count();
             int windows2 = points.Where((_, k) => second[k]).Select(p => p.Charge).Distinct().Count();
-            if (gap < SecondSpeciesMinGapDa || gap < SecondSpeciesGapInSpreads * Math.Max(s1, s2)) return null;
+            if (gap < SecondSpeciesMinGapInEnvelopeWidths * 2 * FormHalfWidth(mass) || gap < SecondSpeciesGapInSpreads * Math.Max(s1, s2)) return null;
             if (windows1 < _options.MinCharges || windows2 < _options.MinCharges) return null;
             if (Math.Min(weight1, weight2) < 0.1 * (weight1 + weight2)) return null;
-            return (weight1 >= weight2 ? c1 : c2, gap / 2);
+            return weight1 >= weight2 ? (c1, gap / 2, c2) : (c2, gap / 2, c1);
         }
 
         /// <summary>
