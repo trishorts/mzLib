@@ -34,7 +34,8 @@ public class IonSamplingTests
         var width = new ConstantPeakWidth(0.04);
         var grid = Grid(960, 970, 0.005);
 
-        double[,] Draw(int seed) => new ForwardModel(models, 28, 32, width, ionSampling: new IonSampling(0.01, seed)).Rasterize(Times, grid);
+        // c = 0.3 charges per unit: about 40 ions in z 30 per scan, so two seeds all but never draw the same ones.
+        double[,] Draw(int seed) => new ForwardModel(models, 28, 32, width, ionSampling: new IonSampling(0.3, seed)).Rasterize(Times, grid);
 
         Assert.That(Row(Draw(1), 1), Is.EqualTo(Row(Draw(1), 1)));
         Assert.That(Row(Draw(1), 1), Is.Not.EqualTo(Row(Draw(2), 1)));
@@ -64,15 +65,17 @@ public class IonSamplingTests
         var grid = Grid(960, 970, 0.005);
         var smooth = new ForwardModel(models, 28, 32, width).Rasterize(Times, grid);
         double smoothArea = Row(smooth, 1).Sum();
-        double k = 20 / smoothArea / 0.005; // ions per unit intensity, so that the scan's charge states hold ~20 ions in this window
+        // Orbitrap signal is proportional to charge: c charges per unit intensity, so z 30 holds c·area/30 ions. Chosen
+        // for about 20 ions in this window (z 30 only).
+        double c = 20 * 30 / smoothArea / 0.005;
 
         double meanArea = Enumerable.Range(0, 400)
-            .Select(seed => Row(new ForwardModel(models, 28, 32, width, ionSampling: new IonSampling(k, seed)).Rasterize(Times, grid), 1).Sum())
+            .Select(seed => Row(new ForwardModel(models, 28, 32, width, ionSampling: new IonSampling(c, seed)).Rasterize(Times, grid), 1).Sum())
             .Average();
         Assert.That(meanArea, Is.EqualTo(smoothArea).Within(0.05 * smoothArea));
 
-        var one = new ForwardModel(models, 28, 32, width, ionSampling: new IonSampling(k, 11)).Rasterize(Times, grid);
-        double ions = Row(one, 1).Sum() * 0.005 * k;
-        Assert.That(ions, Is.EqualTo(Math.Round(ions)).Within(0.05)); // whole ions (unit-area lines)
+        var one = new ForwardModel(models, 28, 32, width, ionSampling: new IonSampling(c, 11)).Rasterize(Times, grid);
+        double ions = Row(one, 1).Sum() * 0.005 * c / 30;
+        Assert.That(ions, Is.EqualTo(Math.Round(ions)).Within(0.05)); // whole ions, each worth z/c of area
     }
 }

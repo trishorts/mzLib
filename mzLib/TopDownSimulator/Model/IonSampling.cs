@@ -4,11 +4,11 @@ using System;
 namespace TopDownSimulator.Model;
 
 /// <summary>
-/// Renders each scan's charge states from whole ions. Every ion is one isotopologue, so an isotopologue line of expected
-/// intensity I holds n ~ Poisson(k·I) ions in a scan (k = <see cref="IonsPerUnitIntensity"/>) and is drawn at n/k. Few
-/// ions make a merged charge state lumpy, narrower than its envelope and different in every scan; averaging scans, or
-/// many ions, restores the envelope. Independent Poisson lines are exactly a Poisson number of ions spread over the
-/// isotopologues by their abundances.
+/// Renders each scan's charge states from whole ions. Every ion is one isotopologue, and an Orbitrap's signal is
+/// proportional to charge, so an isotopologue line of expected intensity I at charge z holds n ~ Poisson(c·I/z) ions in a
+/// scan (c = <see cref="ChargesPerUnitIntensity"/>) and is drawn at n·z/c. Few ions make a merged charge state lumpy,
+/// narrower than its envelope and different in every scan; averaging scans, or many ions, restores the envelope.
+/// Independent Poisson lines are exactly a Poisson number of ions spread over the isotopologues by their abundances.
 /// </summary>
 /// <remarks>
 /// Real single low-resolution Orbitrap scans show exactly that: merged states 0.5–0.85 times their isotope envelope,
@@ -16,14 +16,17 @@ namespace TopDownSimulator.Model;
 /// R 17,500) and on an Exploris 240 (R 15,000). A width scale (<see cref="ChargeStateCoalescence"/>) narrows every scan
 /// alike instead. A charge state rendered coalesced keeps its one peak, with a Poisson total.
 /// </remarks>
-/// <param name="IonsPerUnitIntensity">k: ions per unit of the model's intensity (area).</param>
+/// <param name="ChargesPerUnitIntensity">c: elementary charges per unit of the model's intensity (area).</param>
 /// <param name="Seed">Each (species, charge, scan) draws from its own stream seeded from this, so results do not depend
 /// on the order of evaluation.</param>
-public sealed record IonSampling(double IonsPerUnitIntensity, int Seed)
+public sealed record IonSampling(double ChargesPerUnitIntensity, int Seed)
 {
-    public double IonsPerUnitIntensity { get; init; } = IonsPerUnitIntensity > 0 && double.IsFinite(IonsPerUnitIntensity)
-        ? IonsPerUnitIntensity
-        : throw new ArgumentOutOfRangeException(nameof(IonsPerUnitIntensity), IonsPerUnitIntensity, "Ions per unit intensity must be finite and positive.");
+    public double ChargesPerUnitIntensity { get; init; } = ChargesPerUnitIntensity > 0 && double.IsFinite(ChargesPerUnitIntensity)
+        ? ChargesPerUnitIntensity
+        : throw new ArgumentOutOfRangeException(nameof(ChargesPerUnitIntensity), ChargesPerUnitIntensity, "Charges per unit intensity must be finite and positive.");
+
+    /// <summary>Ions per unit intensity at charge <paramref name="z"/>: c/z.</summary>
+    public double IonsPerUnitIntensity(int z) => ChargesPerUnitIntensity / z;
 
     internal Random StreamFor(int species, int charge, int scan) =>
         new(unchecked(Seed * 1_000_003 + species * 7_919 + charge * 104_729 + scan * 15_485_863));

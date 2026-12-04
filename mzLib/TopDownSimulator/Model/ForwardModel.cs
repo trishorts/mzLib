@@ -176,12 +176,12 @@ public sealed class ForwardModel
     }
 
     /// <summary>One (species, charge) drawn from whole ions in every scan: each isotopologue line holds
-    /// n ~ Poisson(k · expected area) ions and is drawn at n/k; a coalesced charge state keeps its one peak, scaled to a
-    /// Poisson total.</summary>
+    /// n ~ Poisson(k · expected area) ions, k = c/z, and is drawn at n/k; a coalesced charge state keeps its one peak,
+    /// scaled to a Poisson total.</summary>
     private void RasterizeSampled(double[,] result, IonSampling sampling, int species, IsotopeEnvelopeKernel kernel, int z,
         double fz, (double Mu, double Sigma)? coalesced, double[] rtScaledAbundances, double[] mzGrid, int start, int span)
     {
-        double k = sampling.IonsPerUnitIntensity;
+        double k = sampling.IonsPerUnitIntensity(z);
         var weights = new double[kernel.IsotopologueCount];
         for (int s = 0; s < rtScaledAbundances.Length; s++)
         {
