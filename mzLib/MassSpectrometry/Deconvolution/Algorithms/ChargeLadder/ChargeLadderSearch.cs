@@ -361,9 +361,14 @@ namespace MassSpectrometry
         /// of its own, as a form seed is (<see cref="FormSeeds"/>), and keeps v34's half width. At 65 kDa the whole FWHM
         /// (14.0 Da) took an oxidised form, read at 37 charge states 13.0 Da from its base, for the base again, and its
         /// forms came out as its half and third (T-sim v1.2 R140000_R3b_family_high scan 15).</summary>
+        /// <remarks>v40: a series read apart from a second species in its windows is the same as another only within half the
+        /// gap between them: at 65 kDa the relative tolerance (19.6 Da) took a +16 Da oxidised form, and an 18 Da water
+        /// loss, for the base just accepted (T-sim v1.2 R35000_R3b_family_high scan 17).</remarks>
         private bool AlreadyAccepted(List<LadderHypothesis> accepted, LadderHypothesis h) =>
             accepted.Any(a => a.IsDecoy == h.IsDecoy && Math.Abs(a.AverageMass - h.AverageMass) <=
-                (a.FromForms && h.FromForms
+                (a.SecondSpeciesMass is double other
+                    ? 0.5 * Math.Abs(other - a.AverageMass)
+                    : a.FromForms && h.FromForms
                     ? (h.FormCharges >= _options.MinCharges ? 1 : 2) * FormHalfWidth(a.AverageMass)
                     : _options.RelativeTolerance * a.AverageMass));
 
@@ -449,6 +454,16 @@ namespace MassSpectrometry
             var fit = Fit(h, residual);
             var changed = new HashSet<int>();
             double ownMass = OwnEnvelopeHalfWidth(h.AverageMass), offset = Offset(h.IsDecoy);
+            // v40: a series read apart from a second species takes only its own peaks, within half the gap between them, so
+            // the other keeps its charge states (T-sim v1.2 R35000_R3b_family_high scan 17: the base took its oxidised
+            // form's and water loss's peaks with it).
+            double relative = _options.RelativeTolerance;
+            if (h.SecondSpeciesMass is double other)
+            {
+                double halfGap = 0.5 * Math.Abs(other - h.AverageMass);
+                relative = Math.Min(relative, halfGap / h.AverageMass);
+                ownMass = Math.Min(ownMass, halfGap);
+            }
             void Reduce(int j, double keep)
             {
                 if (!claimed[j]) { claimed[j] = true; changed.Add(j); }
@@ -469,7 +484,7 @@ namespace MassSpectrometry
                 Reduce(i, keep);
                 double z = label + offset;
                 // v20: the other lobes of a merged charge state, the peaks its mass was read from (WindowMean), go with it.
-                double target = h.AverageMass / z + Constants.ProtonMass, tolerance = target * _options.RelativeTolerance;
+                double target = h.AverageMass / z + Constants.ProtonMass, tolerance = target * relative;
                 // v34: a matched form goes alone (it is the whole charge state); no other form goes with a match
                 if (!IsForm(featureCharge[i]))
                     for (int j = LowerBound(mz, target - tolerance); j < mz.Length && mz[j] <= target + tolerance; j++)
