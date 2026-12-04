@@ -469,6 +469,24 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TwoFormsInEveryMergedWindowAreTwoSpeciesNotTheirBlend()
+        {
+            // T-sim v1.3 holdout R17500_R3a_family_high, scan 15 (opened at G2): a 45,347.3 Da base and its +16 Da oxidised
+            // form at half its abundance. Their merged charge states sit 16 Da / z apart, both inside one ±300 ppm window, so
+            // v20's window mean read 51 charge states at the base and 23 at the oxidised form and reported one mass,
+            // 45,351.85 (G2: B2 failed on the base +4.5 Da and the oxidised form -11 Da, in every R3a family scenario at
+            // 7.5k-35k).
+            var (mz, y) = TSimScan("TSim_v1_3_holdout_R17500_R3a_family_high_scan15.tsv");
+
+            var masses = new ChargeLadderSearch(V0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 45_347.29) < 1), Is.True, "the base: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 45_363.28) < 1), Is.True, "the oxidised form: " + all);
+            Assert.That(masses.Any(x => x > 45_349 && x < 45_361), Is.False, "a blend: " + all);
+        }
+
+        [Test]
         public void IsotopePeaksAboutAnInstrumentWidthApartReadCloserThanTheirSpacing()
         {
             // 8,748.7 Da at z 11, R 17,500: isotopes 0.0912 Th apart under a 0.0907 Th FWHM. T-sim's centroids sat

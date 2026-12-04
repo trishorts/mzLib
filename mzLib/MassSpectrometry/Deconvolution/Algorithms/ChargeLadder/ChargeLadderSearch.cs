@@ -735,21 +735,24 @@ namespace MassSpectrometry
         /// window, so it is evidence neither for nor against this one. A harmonic of an accepted species, whose windows all
         /// hold its peaks, is left with no evidence; a true 2M keeps its odd charges.</param>
         /// <param name="decoy">Refine on the decoy lattice: label z stands for charge z + ½.</param>
+        /// <param name="windowTolerance">The relative half-width of every charge window (null: the configured tolerance). Set
+        /// only when a second species shares the windows (v40), to keep this one's reading to its own peaks.</param>
         private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, double[] spectrum, int[] featureCharge,
-            bool[]? claimed, HashSet<int>? touched, bool decoy)
+            bool[]? claimed, HashSet<int>? touched, bool decoy, double? windowTolerance = null)
         {
             double offset = Offset(decoy);
+            double rel = windowTolerance ?? _options.RelativeTolerance;
             List<(int Charge, int PeakIndex)> matches = new();
             for (int iteration = 0; iteration < 3; iteration++)
             {
-                matches = Match(mass, mz, intensity, featureCharge, claimed, touched, offset);
+                matches = Match(mass, mz, intensity, featureCharge, claimed, touched, offset, rel);
                 // A charge state fixed by a resolved isotope cluster counts twice toward MinCharges (v4).
                 if (matches.Count + matches.Count(m => Certain(featureCharge[m.PeakIndex], m.Charge)) < _options.MinCharges) return null;
                 // v20: each charge state is read at the intensity-weighted mean of every peak in its window, not at its
                 // tallest peak alone: real merged charge states are lobed, one centroid per lobe.
                 var readings = matches.Select(m =>
                 {
-                    var (meanMz, weight) = WindowMean(mass, m.Charge, offset, mz, intensity, featureCharge, claimed, m.PeakIndex);
+                    var (meanMz, weight) = WindowMean(mass, m.Charge, offset, mz, intensity, featureCharge, claimed, m.PeakIndex, rel);
                     return (Mass: (m.Charge + offset) * (meanMz - Constants.ProtonMass), Weight: weight);
                 }).ToList();
                 // v34: a series that reads any form of an unmixed cluster takes the intensity-weighted median of its charge
@@ -762,6 +765,12 @@ namespace MassSpectrometry
                     : readings.Sum(r => r.Weight * r.Mass) / readings.Sum(r => r.Weight);
             }
 
+            // v40: two species at one mass offset in many windows (a form 16 Da from its base, both inside every ±300 ppm
+            // window at 45 kDa) read as their blend; this one is read from its own peaks, the other left for its own series.
+            if (windowTolerance is null && !decoy
+                && SecondSpecies(mass, matches, offset, mz, intensity, featureCharge, claimed) is { } split)
+                return Refine(split.OwnMass, mz, intensity, spectrum, featureCharge, claimed, touched, decoy, split.HalfGap / split.OwnMass);
+
             int zLo = matches.Min(m => m.Charge), zHi = matches.Max(m => m.Charge);
             var abstaining = new HashSet<int>();
             if (claimed != null)
@@ -770,7 +779,7 @@ namespace MassSpectrometry
                 for (int z = zLo; z <= zHi; z++)
                 {
                     if (matched.Contains(z)) continue;
-                    double target = mass / (z + offset) + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
+                    double target = mass / (z + offset) + Constants.ProtonMass, tol = target * rel;
                     for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
                         if (claimed[i]) { abstaining.Add(z); break; }
                 }
@@ -778,7 +787,7 @@ namespace MassSpectrometry
             int missing = (zHi - zLo + 1) - matches.Count;
             // v27: each charge state's intensity is its whole window's, read at the refined mass from the peaks its mass was
             // read from (v20) and that subtraction takes with it.
-            var read = matches.Select(m => WindowSum(mass, m.Charge, offset, mz, intensity, featureCharge, claimed, m.PeakIndex, touched)).ToList();
+            var read = matches.Select(m => WindowSum(mass, m.Charge, offset, mz, intensity, featureCharge, claimed, m.PeakIndex, touched, rel)).ToList();
             double explained = read.Sum();
             // Two or more charge states fixed by resolved isotope clusters are not chance (v4). The chance model is one of
             // single peaks, so it reads the matched peaks themselves.
@@ -812,9 +821,9 @@ namespace MassSpectrometry
         /// </summary>
         /// <param name="touched">Collects the window's peaks, so a cached refinement is redone when any of them changes.</param>
         private double WindowSum(double mass, int label, double offset, double[] mz, double[] intensity, int[] featureCharge,
-            bool[]? claimed, int matched, HashSet<int>? touched)
+            bool[]? claimed, int matched, HashSet<int>? touched, double relativeTolerance)
         {
-            double target = mass / (label + offset) + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
+            double target = mass / (label + offset) + Constants.ProtonMass, tol = target * relativeTolerance;
             if (IsForm(featureCharge[matched])) return intensity[matched]; // v34: a matched form is read alone
             double w = 0;
             bool sawMatched = false;
@@ -832,11 +841,11 @@ namespace MassSpectrometry
         }
 
         private (double MeanMz, double Weight) WindowMean(double mass, int label, double offset, double[] mz, double[] intensity,
-            int[] featureCharge, bool[]? claimed, int matched)
+            int[] featureCharge, bool[]? claimed, int matched, double relativeTolerance)
         {
             // v34: a matched form is one species' whole charge state, read alone; otherwise forms take no part
             if (IsForm(featureCharge[matched])) return (mz[matched], intensity[matched]);
-            double target = mass / (label + offset) + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
+            double target = mass / (label + offset) + Constants.ProtonMass, tol = target * relativeTolerance;
             double w = 0, m = 0;
             for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
             {
@@ -848,6 +857,73 @@ namespace MassSpectrometry
                 m += intensity[i] * mz[i];
             }
             return (m / w, w);
+        }
+
+        /// <summary>The smallest gap, over either cluster's spread, at which two clusters of a series' window masses are two
+        /// species (CSD engine v40). Two-means splits one normal cluster at about 2.7 spreads and a flat one at 3.5, so lobes
+        /// of one merged charge state stay one species.</summary>
+        internal const double SecondSpeciesGapInSpreads = 4;
+
+        /// <summary>The smallest gap (Da) between two species in one series' windows (v40).</summary>
+        internal const double SecondSpeciesMinGapDa = 3;
+
+        /// <summary>
+        /// Whether a series' windows hold two species at one mass offset (CSD engine v40). Every usable peak in every matched
+        /// window (as <see cref="WindowMean"/> reads them) gives a mass, (z + offset)(m/z − p); the masses, weighted by
+        /// intensity, are split in two by weighted two-means. Two species when the gap is at least
+        /// <see cref="SecondSpeciesGapInSpreads"/> times either cluster's weighted spread and at least
+        /// <see cref="SecondSpeciesMinGapDa"/>, each cluster stands in at least MinCharges windows, and each holds a tenth
+        /// of the intensity. Then this series is the stronger cluster: its mass, and half the gap as its windows' reach.
+        /// Lobes of one merged charge state scatter at random from charge to charge; a second species sits at the same
+        /// mass in every window.
+        /// </summary>
+        private (double OwnMass, double HalfGap)? SecondSpecies(double mass, List<(int Charge, int PeakIndex)> matches, double offset,
+            double[] mz, double[] intensity, int[] featureCharge, bool[]? claimed)
+        {
+            var points = new List<(double Mass, double Weight, int Charge)>();
+            foreach (var (z, matched) in matches)
+            {
+                if (IsForm(featureCharge[matched])) continue;
+                double target = mass / (z + offset) + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
+                for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
+                {
+                    if (!(intensity[i] > 0)) continue;
+                    if (Label(featureCharge[i]) > 0 && Label(featureCharge[i]) != z) continue;
+                    if (IsForm(featureCharge[i])) continue;
+                    if (claimed != null && claimed[i]) continue;
+                    points.Add(((z + offset) * (mz[i] - Constants.ProtonMass), intensity[i], z));
+                }
+            }
+            if (points.Count < 2 * _options.MinCharges) return null;
+            double c1 = points.Min(p => p.Mass), c2 = points.Max(p => p.Mass);
+            bool[] second = new bool[points.Count];
+            for (int it = 0; it < 30; it++)
+            {
+                for (int k = 0; k < points.Count; k++) second[k] = Math.Abs(points[k].Mass - c2) < Math.Abs(points[k].Mass - c1);
+                double w1 = 0, m1 = 0, w2 = 0, m2 = 0;
+                for (int k = 0; k < points.Count; k++)
+                    if (second[k]) { w2 += points[k].Weight; m2 += points[k].Weight * points[k].Mass; }
+                    else { w1 += points[k].Weight; m1 += points[k].Weight * points[k].Mass; }
+                if (w1 == 0 || w2 == 0) return null;
+                double n1 = m1 / w1, n2 = m2 / w2;
+                if (n1 == c1 && n2 == c2) break;
+                (c1, c2) = (n1, n2);
+            }
+            double Spread(bool inSecond, double centre)
+            {
+                double w = 0, v = 0;
+                for (int k = 0; k < points.Count; k++)
+                    if (second[k] == inSecond) { w += points[k].Weight; v += points[k].Weight * (points[k].Mass - centre) * (points[k].Mass - centre); }
+                return Math.Sqrt(v / w);
+            }
+            double gap = c2 - c1, s1 = Spread(false, c1), s2 = Spread(true, c2);
+            double weight1 = points.Where((_, k) => !second[k]).Sum(p => p.Weight), weight2 = points.Where((_, k) => second[k]).Sum(p => p.Weight);
+            int windows1 = points.Where((_, k) => !second[k]).Select(p => p.Charge).Distinct().Count();
+            int windows2 = points.Where((_, k) => second[k]).Select(p => p.Charge).Distinct().Count();
+            if (gap < SecondSpeciesMinGapDa || gap < SecondSpeciesGapInSpreads * Math.Max(s1, s2)) return null;
+            if (windows1 < _options.MinCharges || windows2 < _options.MinCharges) return null;
+            if (Math.Min(weight1, weight2) < 0.1 * (weight1 + weight2)) return null;
+            return (weight1 >= weight2 ? c1 : c2, gap / 2);
         }
 
         /// <summary>
@@ -928,14 +1004,14 @@ namespace MassSpectrometry
         /// </summary>
         /// <param name="offset">0 for targets; for decoys label z stands for charge z + offset.</param>
         private List<(int Charge, int PeakIndex)> Match(double mass, double[] mz, double[] intensity, int[] featureCharge, bool[]? claimed,
-            HashSet<int>? touched, double offset)
+            HashSet<int>? touched, double offset, double? relativeTolerance = null)
         {
             var all = new List<(int Charge, int PeakIndex)>();
             var abstaining = new HashSet<int>();
             for (int z = _options.MinCharge; z <= _options.MaxCharge; z++)
             {
                 double target = mass / (z + offset) + Constants.ProtonMass;
-                double tol = target * _options.RelativeTolerance;
+                double tol = target * (relativeTolerance ?? _options.RelativeTolerance);
                 int lo = LowerBound(mz, target - tol);
                 int best = -1;
                 bool sawClaimed = false;
