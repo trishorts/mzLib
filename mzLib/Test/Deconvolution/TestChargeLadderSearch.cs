@@ -469,6 +469,35 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ResolvedIsotopesGiveTheMonoisotopicMassFromTheTallestIsotope()
+        {
+            // T-sim v1.3 R140000_R2_single_high, scan 15: at 140k a 5 kDa species' isotopes are resolved. v38 stated its
+            // monoisotopic mass as its average mass less averagine's offset, 5,193.024 for 5,192.417 (117 ppm): a few tenths of
+            // a dalton in the average mass carry straight over. The tallest isotope's centroid is good to a few ppm; less
+            // averagine's tallest-to-monoisotopic difference it gives the monoisotopic mass, as Classic reads it.
+            var (mz, y) = TSimScan("TSim_v1_3_R140000_R2_single_high_scan15.tsv");
+
+            var found = new ChargeLadderSearch(V0).Find(mz, y);
+
+            string all = string.Join(", ", found.Select(h => $"{h.AverageMass:F2}/{h.MonoisotopicMass:F4}"));
+            var small = found.Single(h => Math.Abs(h.AverageMass - 5_195.65) < 3);
+            Assert.That(small.MonoisotopicMass, Is.EqualTo(5_192.4168).Within(10e-6 * 5_192.4168), all);
+            var large = found.Single(h => Math.Abs(h.AverageMass - 22_475.03) < 3);
+            Assert.That(large.MonoisotopicMass, Is.EqualTo(22_461.0311).Within(10e-6 * 22_461.0311), all);
+        }
+
+        [Test]
+        public void MergedIsotopesLeaveTheMonoisotopicMassToTheAverageMass()
+        {
+            // At 17.5k the R3a family's charge states are merged: no isotope stands on its own, so no monoisotopic reading.
+            var (mz, y) = TSimScan("TSim_v1_3_holdout_R17500_R3a_family_high_scan15.tsv");
+
+            var found = new ChargeLadderSearch(V0).Find(mz, y);
+
+            Assert.That(found.Where(h => h.AverageMass > 40_000).All(h => h.MonoisotopicMass is null), Is.True);
+        }
+
+        [Test]
         public void IsotopePeaksAboutAnInstrumentWidthApartReadCloserThanTheirSpacing()
         {
             // 8,748.7 Da at z 11, R 17,500: isotopes 0.0912 Th apart under a 0.0907 Th FWHM. T-sim's centroids sat

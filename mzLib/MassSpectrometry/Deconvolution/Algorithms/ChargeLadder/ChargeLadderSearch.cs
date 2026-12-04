@@ -40,10 +40,12 @@ namespace MassSpectrometry
     /// <param name="ChargeIntensities">Each match's intensity (in match order): the summed intensity of every usable peak in
     /// its charge window, as the refinement read it (CSD engine v27). Null: the matched peak's own intensity.</param>
     /// <param name="FormCharges">How many of its charge states it read from forms of unmixed clusters (CSD engine v34, v36).</param>
+    /// <param name="MonoisotopicMass">Read from its resolved isotopes where it has any (<see cref="ChargeLadderSearch"/>
+    /// MonoisotopicFromResolvedIsotopes, CSD engine v41); null where its isotopes merge.</param>
     internal sealed record LadderHypothesis(double AverageMass, int MinCharge, int MaxCharge,
         IReadOnlyList<(int Charge, int PeakIndex)> Matches, double ExplainedIntensity, int MissingInteriorCharges, double Score,
         double LogNullProbability, int ApexCharge = 0, bool IsDecoy = false, IReadOnlyList<double>? ChargeIntensities = null,
-        int FormCharges = 0)
+        int FormCharges = 0, double? MonoisotopicMass = null)
     {
         /// <summary>Whether it read any form of an unmixed cluster (CSD engine v34).</summary>
         public bool FromForms => FormCharges > 0;
@@ -119,6 +121,7 @@ namespace MassSpectrometry
             ArgumentNullException.ThrowIfNull(intensity);
             if (mz.Length != intensity.Length) throw new ArgumentException("m/z and intensity arrays differ in length.");
             if (mz.Length == 0) return new List<LadderHypothesis>();
+            var (rawMz, rawIntensity) = (mz, intensity);
             // v4: resolved isotope clusters become single, charge-certain features (see BuildFeatures).
             var (fmz, fy, fz) = BuildFeatures(mz, intensity);
             mz = fmz; intensity = fy;
@@ -170,7 +173,64 @@ namespace MassSpectrometry
                     dirty.Add(true);
                 }
             }
-            return Reported(accepted);
+            return WithMonoisotopic(Reported(accepted), rawMz, rawIntensity);
+        }
+
+        /// <summary>Each reported species with its monoisotopic mass read from its resolved isotopes (v41).</summary>
+        private List<LadderHypothesis> WithMonoisotopic(List<LadderHypothesis> reported, double[] rawMz, double[] rawIntensity) =>
+            reported.Select(h => h with { MonoisotopicMass = MonoisotopicFromResolvedIsotopes(h, rawMz, rawIntensity) }).ToList();
+
+        private static readonly Averagine MonoModel = new();
+
+        /// <summary>
+        /// A species' monoisotopic mass from its resolved isotopes (CSD engine v41), as Classic reads it: at each matched
+        /// charge state whose isotopes are resolved (spacing 1.00335/z at least three isotope tolerances, as v11), the
+        /// tallest peak within the species' own isotope envelope (± 3σ / z about its average-mass m/z) that is a cluster
+        /// member, an isotope neighbour standing within tolerance at ± 1.00335/z, gives the most-abundant mass; less
+        /// averagine's most-abundant-to-monoisotopic difference, that is one estimate. An estimate further than 1.5 Da from
+        /// the average-mass reading's own (average less averagine's offset) is another species' peak and is dropped. The
+        /// mass is the intensity-weighted median of the estimates; null without any (merged isotopes, or a decoy).
+        /// The average mass is good to a few tenths of a dalton, which an average-derived monoisotopic mass carries over
+        /// (T-sim v1.3 R140000_R2_single_high scan 15: 5,193.024 for 5,192.417); a resolved isotope's centroid is good to a
+        /// few ppm, and the tallest one is the one a detection floor never removes.
+        /// </summary>
+        internal double? MonoisotopicFromResolvedIsotopes(LadderHypothesis h, double[] rawMz, double[] rawIntensity)
+        {
+            if (h.IsDecoy || rawMz.Length == 0) return null;
+            const double spacing = 1.00335483507;
+            int averageIndex = MonoModel.GetMostIntenseMassIndex(h.AverageMass);
+            double averageToMono = MonoModel.GetAllTheoreticalMasses(averageIndex).Zip(MonoModel.GetAllTheoreticalIntensities(averageIndex), (m, y) => m * y).Sum()
+                / MonoModel.GetAllTheoreticalIntensities(averageIndex).Sum() - (MonoModel.GetAllTheoreticalMasses(averageIndex)[0] - MonoModel.GetDiffToMonoisotopic(averageIndex));
+            double fromAverage = h.AverageMass - averageToMono;
+            var estimates = new List<(double Mass, double Weight)>();
+            foreach (int z in h.Matches.Select(m => m.Charge).Distinct())
+            {
+                double centre = h.AverageMass / z + Constants.ProtonMass, d = spacing / z;
+                double isotopeTol = _options.IsotopeTolerancePpm * 1e-6 * centre;
+                if (d < 3 * isotopeTol) continue; // merged or at the edge of resolution: no isotope of its own
+                double half = OwnEnvelopeHalfWidth(h.AverageMass) / z;
+                int tallest = -1;
+                for (int i = LowerBound(rawMz, centre - half); i < rawMz.Length && rawMz[i] <= centre + half; i++)
+                {
+                    if (!(rawIntensity[i] > 0) || (tallest >= 0 && rawIntensity[i] <= rawIntensity[tallest])) continue;
+                    bool neighbour = HasPeakNear(rawMz, rawIntensity, rawMz[i] - d, isotopeTol) || HasPeakNear(rawMz, rawIntensity, rawMz[i] + d, isotopeTol);
+                    if (neighbour) tallest = i;
+                }
+                if (tallest < 0) continue;
+                double mostAbundant = z * (rawMz[tallest] - Constants.ProtonMass);
+                int index = MonoModel.GetMostIntenseMassIndex(mostAbundant);
+                double mono = mostAbundant - MonoModel.GetDiffToMonoisotopic(index);
+                if (Math.Abs(mono - fromAverage) > 1.5) continue;
+                estimates.Add((mono, rawIntensity[tallest]));
+            }
+            return estimates.Count == 0 ? null : WeightedMedian(estimates.Select(e => (e.Mass, e.Weight)).ToList());
+        }
+
+        private static bool HasPeakNear(double[] mz, double[] intensity, double target, double tolerance)
+        {
+            for (int i = LowerBound(mz, target - tolerance); i < mz.Length && mz[i] <= target + tolerance; i++)
+                if (intensity[i] > 0) return true;
+            return false;
         }
 
         /// <summary>
@@ -398,6 +458,7 @@ namespace MassSpectrometry
             List<(LadderHypothesis Accepted, List<LadderHypothesis> Contenders)>? trace = null, bool withDecoys = false)
         {
             if (mz.Length == 0) return new List<LadderHypothesis>();
+            var (rawMz, rawIntensity) = (mz, intensity);
             var (fmz, fy, fz) = BuildFeatures(mz, intensity);
             mz = fmz; intensity = fy;
             var candidates = AllCandidates(mz, intensity, fz, withDecoys);
@@ -425,7 +486,7 @@ namespace MassSpectrometry
                 Subtract(best, mz, intensity, residual, fz, claimed);
                 candidates.AddRange(NewCandidates(candidates, accepted, mz, residual, intensity, fz, claimed, withDecoys));
             }
-            return Reported(accepted);
+            return WithMonoisotopic(Reported(accepted), rawMz, rawIntensity);
         }
 
         /// <summary>
