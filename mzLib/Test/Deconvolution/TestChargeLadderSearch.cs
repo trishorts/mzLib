@@ -468,6 +468,35 @@ namespace Test.Deconvolution
             Assert.That(near.Any(c => c.ChargeKept && c.Z != 11), Is.False, "a z 11 envelope kept at another charge: " + all);
         }
 
+        [Test]
+        public void IsotopePeaksAboutAnInstrumentWidthApartReadCloserThanTheirSpacing()
+        {
+            // 8,748.7 Da at z 11, R 17,500: isotopes 0.0912 Th apart under a 0.0907 Th FWHM. T-sim's centroids sat
+            // 0.084-0.087 Th apart (R17500_R2_family_high scan 1), about 0.95 of the spacing.
+            double mz = (8_748.7 + 11 * 1.00727646688) / 11;
+            double fwhm = Math.Pow(mz, 1.5) / (17_500 * Math.Sqrt(200));
+            double f = ChargeLadderSearch.ApparentSpacingFactor(8_748.7, 11, fwhm);
+            Assert.That(f, Is.InRange(0.92, 0.97));
+            // Well resolved, the maxima sit at the isotopes.
+            Assert.That(ChargeLadderSearch.ApparentSpacingFactor(8_748.7, 11, fwhm / 10), Is.GreaterThan(0.995));
+            // Merged (0.033 Th spacing under a 0.1 Th line), there are no separate maxima to space.
+            Assert.That(double.IsNaN(ChargeLadderSearch.ApparentSpacingFactor(8_748.7, 30, 0.1)), Is.True);
+        }
+
+        [Test]
+        public void KnowingTheResolvingPowerTheEnvelopeKeepsItsOwnCharge()
+        {
+            // As AnEnvelopeWhoseIsotopesPullTogetherIsNotGivenTheNextCharge, with the instrument's resolving power given:
+            // the walk expects the pulled-in spacing, so the z 11 envelope is walked, and kept, at z 11.
+            var (mz, y) = TSimScan("TSim_R17500_R2_family_high_scan1.tsv");
+
+            var clusters = new ChargeLadderSearch(V0 with { ResolvingPowerAt200 = 17_500 }).Clusters(mz, y);
+
+            var near = clusters.Where(c => c.Members.Any(j => mz[j] > 796.10 && mz[j] < 796.50)).ToList();
+            string all = string.Join(", ", near.Select(c => $"z{c.Z}{(c.ChargeKept ? "" : "?")} n{c.Members.Length} at {c.Members.Average(j => mz[j]):F3}"));
+            Assert.That(near.Any(c => c.ChargeKept && c.Z == 11), Is.True, "z 11 not kept: " + all);
+        }
+
         /// <summary>Peaks within 10 ppm summed into one centroid at their weighted m/z, as an instrument centroids them.</summary>
         private static List<(double Mz, double Intensity)> Centroided(IEnumerable<(double Mz, double Intensity)> peaks)
         {

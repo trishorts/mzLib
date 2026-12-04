@@ -19,9 +19,14 @@ namespace MassSpectrometry
     /// instead of leaving every third or fifth charge state to read as a complete series at 2M/3 or 2M/5. CSD engine v15.</param>
     /// <param name="YieldDecoysToDimers">With decoys on, a winning decoy yields to a real dimer at twice its mass
     /// (<see cref="ChargeLadderSearch"/> PreferDimerTarget). Off only to measure the rule.</param>
+    /// <param name="ResolvingPowerAt200">The Orbitrap's resolving power at m/z 200 (FWHM = (m/z)^1.5 / (R·√200)), when
+    /// known. Isotope peaks about an instrument width apart pull together, so their centroids sit closer than 1.00335/z;
+    /// with R given, the isotope walk and its charge fit expect that spacing (<see cref="ChargeLadderSearch.ApparentSpacingFactor"/>,
+    /// CSD engine v39). Null: the textbook spacing.</param>
     internal sealed record ChargeLadderOptions(int MinCharge, int MaxCharge, double MinMass, double MaxMass,
         double RelativeTolerance, int MinCharges, double MaxNullProbability = 1e-6, double LocalDensityHalfWindow = 10,
-        double IsotopeTolerancePpm = 10, int MinClusterIsotopes = 3, double SearchMassFactor = 2, bool YieldDecoysToDimers = true)
+        double IsotopeTolerancePpm = 10, int MinClusterIsotopes = 3, double SearchMassFactor = 2, bool YieldDecoysToDimers = true,
+        double? ResolvingPowerAt200 = null)
     {
         /// <summary>The largest mass searched (MaxMass × SearchMassFactor).</summary>
         public double SearchMaxMass => MaxMass * SearchMassFactor;
@@ -1017,6 +1022,68 @@ namespace MassSpectrometry
         /// cluster (CSD engine v38): a quarter, half of the walk's own limit (0.5).</summary>
         internal const double CompressedChargeMargin = 0.25;
 
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<(double R, int Z, int MzBucket), double> Compression = new();
+
+        /// <summary>The walk's spacing factor at a peak's m/z and a charge: <see cref="ApparentSpacingFactor"/> for the
+        /// mass that charge implies, under the instrument width there. 1 without a resolving power; 1 where the spacing is
+        /// over 2.5 line widths (the maxima sit at the isotopes) or under 0.4 (the isotopes merge, and the walk finds no
+        /// cluster); 1 where the envelope shows no separate maxima. Cached for every search, per resolving power, charge
+        /// and whole m/z.</summary>
+        private double CompressionAt(double mz, int z)
+        {
+            if (_options.ResolvingPowerAt200 is not double r) return 1;
+            double fwhm = Math.Pow(mz, 1.5) / (r * Math.Sqrt(200)), ratio = 1.00335483507 / z / fwhm;
+            if (ratio >= 2.5 || ratio < 0.4) return 1;
+            return Compression.GetOrAdd((r, z, (int)Math.Round(mz)), key =>
+            {
+                double f = ApparentSpacingFactor(z * (key.MzBucket - Constants.ProtonMass), z, Math.Pow(key.MzBucket, 1.5) / (r * Math.Sqrt(200)));
+                return double.IsFinite(f) ? f : 1;
+            });
+        }
+
+        /// <summary>
+        /// How far apart an averagine envelope's centroids sit, over its isotope spacing, at charge
+        /// <paramref name="charge"/> under a Gaussian line of FWHM <paramref name="fwhmTh"/> (CSD engine v39). The
+        /// isotopologues are summed on a fine grid, the local maxima above a tenth of the highest are refined by a parabola,
+        /// and their least-squares spacing over consecutive isotope steps is divided by 1.00335/z, as the walk fits its
+        /// members. Overlapping peaks pull each maximum toward its stronger neighbour, so the factor falls below 1 as the
+        /// spacing nears the line width. NaN when fewer than three maxima stand apart (the isotopes merge) or two
+        /// neighbouring maxima are more than 1.5 spacings apart (one has merged away).
+        /// </summary>
+        internal static double ApparentSpacingFactor(double mass, int charge, double fwhmTh)
+        {
+            const double spacing = 1.00335483507;
+            var averagine = new Averagine();
+            int index = averagine.GetMostIntenseMassIndex(mass);
+            var masses = averagine.GetAllTheoreticalMasses(index);
+            var intensities = averagine.GetAllTheoreticalIntensities(index);
+            var lines = masses.Zip(intensities, (m, y) => ((m + charge * Constants.ProtonMass) / charge, y)).OrderBy(l => l.Item1).ToArray();
+            double sigma = fwhmTh / 2.354820045030949, d = spacing / charge;
+            double lo = lines[0].Item1 - 4 * sigma, hi = lines[^1].Item1 + 4 * sigma, step = Math.Min(sigma, d) / 20;
+            int n = (int)((hi - lo) / step) + 1;
+            var y = new double[n];
+            for (int k = 0; k < n; k++)
+            {
+                double x = lo + k * step, sum = 0;
+                foreach (var (c, w) in lines) { double u = (x - c) / sigma; if (u * u < 64) sum += w * Math.Exp(-0.5 * u * u); }
+                y[k] = sum;
+            }
+            double top = y.Max();
+            var maxima = new List<double>();
+            for (int k = 1; k + 1 < n; k++)
+            {
+                if (!(y[k] > y[k - 1] && y[k] >= y[k + 1]) || y[k] < 0.1 * top) continue;
+                double denom = y[k - 1] - 2 * y[k] + y[k + 1];
+                maxima.Add(lo + k * step + (denom < 0 ? 0.5 * (y[k - 1] - y[k + 1]) / denom * step : 0));
+            }
+            if (maxima.Count < 3) return double.NaN;
+            for (int k = 1; k < maxima.Count; k++)
+                if (maxima[k] - maxima[k - 1] > 1.5 * d) return double.NaN;
+            double kMean = (maxima.Count - 1) / 2.0, mMean = maxima.Average(), sxx = 0, sxy = 0;
+            for (int k = 0; k < maxima.Count; k++) { sxx += (k - kMean) * (k - kMean); sxy += (k - kMean) * (maxima[k] - mMean); }
+            return sxy / sxx / d;
+        }
+
         /// <summary>Two masses the ladder would take for one species (as for accepted species, within the relative tolerance).</summary>
         private bool SameSpecies(double a, double b) => Math.Abs(a - b) <= _options.RelativeTolerance * Math.Max(a, b);
 
@@ -1040,6 +1107,9 @@ namespace MassSpectrometry
                 for (int z = _options.MaxCharge; z >= _options.MinCharge; z--)
                 {
                     double d = spacing / z;
+                    // v39: with the resolving power known, the walk expects the spacing the centroids actually show.
+                    double compression = CompressionAt(mz[i], z);
+                    d *= compression;
                     double tol = Math.Min(configuredTol, d / 3);
                     var members = new List<int> { i };
                     var steps = new List<int> { 0 };
@@ -1061,7 +1131,7 @@ namespace MassSpectrometry
                     double kMean = steps.Average(), mMean = members.Average(j => mz[j]);
                     double sxx = steps.Sum(k => (k - kMean) * (k - kMean));
                     double sxy = steps.Select((k, q) => (k - kMean) * (mz[members[q]] - mMean)).Sum();
-                    double fitted = spacing / (sxy / sxx), deviation = Math.Abs(fitted - z);
+                    double fitted = spacing / (sxy / sxx) * compression, deviation = Math.Abs(fitted - z);
                     if (!(deviation <= 0.5)) continue;
                     if (best != null && (members.Count < best.Count || (members.Count == best.Count && deviation >= bestDeviation))) continue;
                     // v5: a real envelope shows most of the isotopes averagine predicts for its mass; a few peaks that
