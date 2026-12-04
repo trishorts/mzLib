@@ -450,6 +450,24 @@ namespace Test.Deconvolution
             Assert.That(near.Any(c => c.Z == 20), Is.False, "every other isotope of z 40 walked at z 20: " + all);
         }
 
+        [Test]
+        public void AnEnvelopeWhoseIsotopesPullTogetherIsNotGivenTheNextCharge()
+        {
+            // T-sim v1.2 R17500_R2_family_high, scan 1: family_base (8,748.7 Da) at z 11 near m/z 796.3. Its isotopes are
+            // 0.091 Th apart, about one instrument FWHM at R 17,500, so the overlapping peaks pull their maxima together
+            // and the centroids sit 0.084-0.087 Th apart. At 10 ppm the z 11 walk keeps three, the z 12 walk all five, and
+            // the members' own spacing (z 11.6) passes for z 12. On v37 the cluster stood at z 12 in every scan of both
+            // R2 family scenarios (CSD results/b_engine/clusters: 283 of 1,740 charge-kept clusters at 17.5k z 11-20).
+            var (mz, y) = TSimScan("TSim_R17500_R2_family_high_scan1.tsv");
+
+            var clusters = new ChargeLadderSearch(V0).Clusters(mz, y);
+
+            var near = clusters.Where(c => c.Members.Any(j => mz[j] > 796.10 && mz[j] < 796.50)).ToList();
+            string all = string.Join(", ", near.Select(c => $"z{c.Z}{(c.ChargeKept ? "" : "?")} n{c.Members.Length} at {c.Members.Average(j => mz[j]):F3}"));
+            Assert.That(near, Is.Not.Empty, "no cluster: " + all);
+            Assert.That(near.Any(c => c.ChargeKept && c.Z != 11), Is.False, "a z 11 envelope kept at another charge: " + all);
+        }
+
         /// <summary>Peaks within 10 ppm summed into one centroid at their weighted m/z, as an instrument centroids them.</summary>
         private static List<(double Mz, double Intensity)> Centroided(IEnumerable<(double Mz, double Intensity)> peaks)
         {

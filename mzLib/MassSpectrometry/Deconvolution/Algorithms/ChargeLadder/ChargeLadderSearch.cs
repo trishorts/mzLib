@@ -1013,6 +1013,10 @@ namespace MassSpectrometry
         /// </summary>
         internal const int MinSuperposedCharges = 2;
 
+        /// <summary>How far below the walked charge the members' fitted charge may fall with the charge still kept on the
+        /// cluster (CSD engine v38): a quarter, half of the walk's own limit (0.5).</summary>
+        internal const double CompressedChargeMargin = 0.25;
+
         /// <summary>Two masses the ladder would take for one species (as for accepted species, within the relative tolerance).</summary>
         private bool SameSpecies(double a, double b) => Math.Abs(a - b) <= _options.RelativeTolerance * Math.Max(a, b);
 
@@ -1032,7 +1036,7 @@ namespace MassSpectrometry
                 double configuredTol = _options.IsotopeTolerancePpm * 1e-6 * mz[i];
                 List<int>? best = null, bestSteps = null;
                 int bestZ = 0;
-                double bestDeviation = double.PositiveInfinity;
+                double bestDeviation = double.PositiveInfinity, bestFitted = double.NaN;
                 for (int z = _options.MaxCharge; z >= _options.MinCharge; z--)
                 {
                     double d = spacing / z;
@@ -1057,7 +1061,7 @@ namespace MassSpectrometry
                     double kMean = steps.Average(), mMean = members.Average(j => mz[j]);
                     double sxx = steps.Sum(k => (k - kMean) * (k - kMean));
                     double sxy = steps.Select((k, q) => (k - kMean) * (mz[members[q]] - mMean)).Sum();
-                    double deviation = Math.Abs(spacing / (sxy / sxx) - z);
+                    double fitted = spacing / (sxy / sxx), deviation = Math.Abs(fitted - z);
                     if (!(deviation <= 0.5)) continue;
                     if (best != null && (members.Count < best.Count || (members.Count == best.Count && deviation >= bestDeviation))) continue;
                     // v5: a real envelope shows most of the isotopes averagine predicts for its mass; a few peaks that
@@ -1068,6 +1072,7 @@ namespace MassSpectrometry
                     bestSteps = steps;
                     bestZ = z;
                     bestDeviation = deviation;
+                    bestFitted = fitted;
                 }
                 if (best == null) continue;
                 // v6: every other (or every third) isotope of a higher charge also walks as a cluster; it is not made.
@@ -1080,7 +1085,12 @@ namespace MassSpectrometry
                 // v11: a cluster walked at a tolerance tighter than the configured one (spacing under three configured
                 // tolerances) is at the edge of resolution, where peaks pull together and the spacing reads short; it is
                 // merged into one feature, but its charge is left to the ladder.
-                int featureZ = spacing / bestZ >= 3 * configuredTol ? bestZ : 0;
+                // v38: the same pull reads a charge one too high wherever isotopes are about an instrument width apart, at
+                // any tolerance. Pulling together only shortens the spacing, so a true z cluster fits above z, never below.
+                // Members fitting more than a quarter charge below the walked charge are the next charge down, compressed:
+                // that charge too is left to the ladder (T-sim v1.2: 941 of 1,675 charge-kept clusters one charge high,
+                // and 26 of about 60,000 right ones).
+                int featureZ = spacing / bestZ >= 3 * configuredTol && !(bestFitted < bestZ - CompressedChargeMargin) ? bestZ : 0;
                 // v21: a charge-certain cluster may be two species, one at its charge and one at a fraction of it.
                 var superposed = featureZ > 0 ? Superposed(best, bestSteps!, bestZ, mz, intensity) : null;
                 if (superposed is { } candidate)

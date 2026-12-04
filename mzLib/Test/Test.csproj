@@ -111,6 +111,9 @@
     <None Update="Deconvolution\TestData\TSim_R140000_R3a_single_pierce_scan8.tsv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Update="Deconvolution\TestData\TSim_R17500_R2_family_high_scan1.tsv">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Update="Deconvolution\TestData\TSim_R140000_R2_mix_high_scan12.tsv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
