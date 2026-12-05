@@ -1331,9 +1331,15 @@ namespace MassSpectrometry
                     // v9: the members' own spacing (least-squares slope of m/z on isotope step) fixes the charge. A walk at
                     // z ± 1 drifts by only d/z per step, so at high charge it collects the same isotopes; it is kept only if
                     // its charge is within half a unit of the fitted one, and among equal counts the nearer charge wins.
-                    double kMean = steps.Average(), mMean = members.Average(j => mz[j]);
-                    double sxx = steps.Sum(k => (k - kMean) * (k - kMean));
-                    double sxy = steps.Select((k, q) => (k - kMean) * (mz[members[q]] - mMean)).Sum();
+                    // v45: weighted by intensity. Walks at z and z ± 1 share the cluster's strong core isotopes and differ at
+                    // its weak edges, where a dense spectrum offers a peak at any step: unweighted, the edges set the slope
+                    // (PXD059108 SunLab run 1 scan 1408: carbonic anhydrase's z 41 cluster walked one step further at z 42 on
+                    // a stray peak and fitted 42).
+                    double wSum = members.Sum(j => intensity[j]);
+                    double kMean = steps.Select((k, q) => k * intensity[members[q]]).Sum() / wSum;
+                    double mMean = members.Sum(j => intensity[j] * mz[j]) / wSum;
+                    double sxx = steps.Select((k, q) => intensity[members[q]] * (k - kMean) * (k - kMean)).Sum();
+                    double sxy = steps.Select((k, q) => intensity[members[q]] * (k - kMean) * (mz[members[q]] - mMean)).Sum();
                     double fitted = spacing / (sxy / sxx) * compression, deviation = Math.Abs(fitted - z);
                     if (!(deviation <= 0.5)) continue;
                     if (best != null && (members.Count < best.Count || (members.Count == best.Count && deviation >= bestDeviation))) continue;

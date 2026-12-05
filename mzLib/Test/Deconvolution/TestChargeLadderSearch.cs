@@ -486,6 +486,19 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void InADenseForestCarbonicAnhydraseIsNotReadAChargeOff()
+        {
+            // PXD059108 SunLab run 1, scan 1408 (CE-MS, opened at G2): v38 reported 29,689.84 (z 42) and 29,767.97 (z 38),
+            // carbonic anhydrase II (28,981.29 Da) read one charge off, with no charge states of their own.
+            var (mz, y) = TSimScan("PXD059108_SunLab1_scan1408.tsv");
+
+            var masses = new ChargeLadderSearch(V0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 29_689.84) < 10 || Math.Abs(x - 29_767.97) < 10), Is.False, "carbonic anhydrase a charge off: " + all);
+        }
+
+        [Test]
         public void InADenseForestAThirdOfProteinAgIsNotReported()
         {
             // PXD059108 SunLab run 1, scan 1690: v38 reported 16,822.03 (z 16, score 1.8e8), a third of Protein AG
