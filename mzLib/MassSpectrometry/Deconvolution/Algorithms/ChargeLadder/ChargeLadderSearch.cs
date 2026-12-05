@@ -179,8 +179,41 @@ namespace MassSpectrometry
         }
 
         /// <summary>Each reported species with its monoisotopic mass read from its resolved isotopes (v41).</summary>
-        private List<LadderHypothesis> WithMonoisotopic(List<LadderHypothesis> reported, double[] rawMz, double[] rawIntensity) =>
-            reported.Select(h => h with { MonoisotopicMass = MonoisotopicFromResolvedIsotopes(h, rawMz, rawIntensity) }).ToList();
+        private List<LadderHypothesis> WithMonoisotopic(List<LadderHypothesis> reported, double[] rawMz, double[] rawIntensity)
+        {
+            var read = reported.Select(h => h with { MonoisotopicMass = MonoisotopicFromResolvedIsotopes(h, rawMz, rawIntensity) }).ToList();
+            return read.Where(h => !IsAShiftedReadingOf(h, read)).ToList();
+        }
+
+        /// <summary>The isotope spacing (Da) of averagine's resolved isotopes, for comparing monoisotopic readings (v47).</summary>
+        internal const double AveragineIsotopeSpacing = 1.00235;
+
+        /// <summary>
+        /// Whether a reported series is another's isotopes read again (CSD engine v47): it stands on fewer than
+        /// <see cref="ChargeLadderOptions.MinCharges"/> charge states (certain only by its clusters, v4), and its
+        /// monoisotopic reading lies on the isotope lattice of a fuller series (more charge states, or as many and a higher
+        /// score) within <see cref="MaxMonoFromAverage"/> of it. Accepted first, the shifted series takes a cluster the
+        /// full one then lacks, so the full one can stand below MinCharges too. A small species' clusters at 140k can read their intensity-weighted mean
+        /// an isotope off on lumpy isotope heights, so two of them form a second series a dalton from the full one, on the
+        /// same isotopes (T-sim v1.3 holdout R140000_R1_family_high scan 19: 2,706.24 Da over z 2 and z 4 beside 2,705.18
+        /// over z 1-5, readings 2,704.6279 and 2,703.6257; 9 such false targets in A5's 140k z 1-5 cell at G2). Two
+        /// species a dalton apart that each hold a ladder of their own (T-sim's trap pair) are both kept.
+        /// </summary>
+        private bool IsAShiftedReadingOf(LadderHypothesis h, List<LadderHypothesis> reported)
+        {
+            if (h.IsDecoy || h.Matches.Count >= _options.MinCharges || h.MonoisotopicMass is not double mono) return false;
+            foreach (var o in reported)
+            {
+                if (ReferenceEquals(o, h) || o.IsDecoy || o.MonoisotopicMass is not double other) continue;
+                bool fuller = o.Matches.Count > h.Matches.Count || (o.Matches.Count == h.Matches.Count && o.Score > h.Score);
+                if (!fuller) continue;
+                if (Math.Abs(o.AverageMass - h.AverageMass) > MaxMonoFromAverage) continue;
+                double steps = (mono - other) / AveragineIsotopeSpacing;
+                int k = (int)Math.Round(steps);
+                if (Math.Abs(k) <= 3 && Math.Abs(mono - other - k * AveragineIsotopeSpacing) <= _options.IsotopeTolerancePpm * 1e-6 * other) return true;
+            }
+            return false;
+        }
 
         private static readonly Averagine MonoModel = new();
 

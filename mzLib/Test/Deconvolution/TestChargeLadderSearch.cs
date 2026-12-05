@@ -582,6 +582,21 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TwoReportsOnOneIsotopeLatticeAreOneSpecies()
+        {
+            // T-sim v1.3 holdout R140000_R1_family_high, scan 19 (opened at G2): the oxidised form (2,705.32 Da average,
+            // 2,703.6257 monoisotopic) came out twice, at 2,705.18 over z 1-5 and at 2,706.24 from its z 2 and z 4 clusters,
+            // whose intensity-weighted means sit 1 Da high on lumpy isotope heights. The second counted as a false target in
+            // A5's 140k z 1-5 cell (9 such at G2, decoys below them). Both read the same isotopes.
+            var (mz, y) = TSimScan("TSim_v1_3_holdout_R140000_R1_family_high_scan19.tsv");
+
+            var found = new ChargeLadderSearch(V0 with { ResolvingPowerAt200 = 140_000 }).Find(mz, y);
+
+            string all = string.Join(", ", found.Select(h => $"{h.AverageMass:F2}/{h.MonoisotopicMass:F4} z{h.MinCharge}-{h.MaxCharge} n{h.Matches.Count}"));
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - 2_705.32) < 2.5), Is.EqualTo(1), "the oxidised form once: " + all);
+        }
+
+        [Test]
         public void MergedIsotopesLeaveTheMonoisotopicMassToTheAverageMass()
         {
             // At 17.5k the R3a family's charge states are merged: no isotope stands on its own, so no monoisotopic reading.
