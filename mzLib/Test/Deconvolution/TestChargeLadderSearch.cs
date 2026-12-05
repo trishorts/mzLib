@@ -581,6 +581,25 @@ namespace Test.Deconvolution
             }
         }
 
+        [TestCase("TSim_v1_2_R140000_R2_mix_pierce_scan21.tsv", 140_000, 13_700.0, 13_760.0, 27_457.7)]
+        [TestCase("TSim_v1_2_R35000_R3b_mix_pierce_scan15.tsv", 35_000, 28_250.0, 28_300.0, 57_618.9)]
+        public void AHalfWhoseDoubleOtherSpeciesConsumedIsItsShadow(string scan, int resolvingPower, double halfLo, double halfHi, double kept)
+        {
+            // T-sim v1.2: R140000_R2_mix_pierce scan 21 reported 13,733.0 Da, half of mix_6 (27,457.7), on every engine
+            // since v38; R35000_R3b_mix_pierce scan 15 reported 28,273.9 Da, half of mix_6 (56,555.7, 2% abundance), since
+            // v40. Each double is a valid series on the unsubtracted scan (27,458.9: score 2.2e8, lnP0 -44.7), but other
+            // species accepted first took its peaks, so no double stands on the residual and the half rule let the half
+            // stand on the leftovers at the double's even charges. Read on the unsubtracted spectrum at whole windows, the
+            // half carries little of its own above its double.
+            var (mz, y) = TSimScan(scan);
+
+            var masses = new ChargeLadderSearch(V0 with { ResolvingPowerAt200 = resolvingPower }).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => x > halfLo && x < halfHi), Is.False, "the shadow half: " + all);
+            if (kept > 50_000) Assert.That(masses.Any(x => Math.Abs(x - kept) < 5), Is.True, "the strongest species: " + all);
+        }
+
         [Test]
         public void AHalfOfAFamilyReadApartIsJudgedAgainstItsWholeWindows()
         {

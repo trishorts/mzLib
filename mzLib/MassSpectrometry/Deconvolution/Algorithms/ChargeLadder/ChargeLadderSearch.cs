@@ -537,7 +537,23 @@ namespace MassSpectrometry
                 var doubleWhole = Refine(acceptedDouble.AverageMass, mz, intensity, intensity, featureCharge, null, null, false, _options.RelativeTolerance);
                 return halfWhole != null && doubleWhole != null && CarriesLittleOfItsOwn(halfWhole, doubleWhole, intensity) ? null : best;
             }
-            if (parent == null) return best;
+            // v52: no double stands on the residual, but one may on the unsubtracted spectrum: other species accepted first
+            // took its peaks, and the half reads the leftovers at its even charges (T-sim v1.2 R140000_R2_mix_pierce scan 21:
+            // 13,733.0 Da, half of 27,457.7, whose series scores 2.2e8 unsubtracted; reported on every engine since v38). The
+            // double is read at whole windows on the unsubtracted spectrum, the half as it stands on the residual (the
+            // unsubtracted half windows hold the accepted species' peaks too); where that double is a valid series and the
+            // half carries little of its own above it, the half is its shadow and is set aside.
+            if (parent == null)
+            {
+                // as the residual's double, refined from 2X and either end of its tolerance (X's mass error doubles in it)
+                LadderHypothesis? doubleWhole = null;
+                foreach (double start in new[] { twice, twice * (1 - _options.RelativeTolerance), twice * (1 + _options.RelativeTolerance) })
+                {
+                    var h = Refine(start, mz, intensity, intensity, featureCharge, null, null, false, _options.RelativeTolerance);
+                    if (h != null && h.LogNullProbability <= maxLog && h.Score > 0 && (doubleWhole == null || h.Score > doubleWhole.Score)) doubleWhole = h;
+                }
+                return doubleWhole != null && CarriesLittleOfItsOwn(best, doubleWhole, residual) ? null : best;
+            }
             // v51: like with like. The winner's readings are whole windows; a double read apart from a second species (v40)
             // reads windows of half the gap between them, so its odd neighbours read low and a half of the pair seemed to
             // carry its own (T-sim v1.2 R7500_R3b_family_high scan 5: 32,712.3 Da, median share 0.76 against the base read
