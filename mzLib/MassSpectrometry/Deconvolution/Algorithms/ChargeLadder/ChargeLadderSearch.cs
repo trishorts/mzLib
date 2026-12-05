@@ -185,47 +185,132 @@ namespace MassSpectrometry
         private static readonly Averagine MonoModel = new();
 
         /// <summary>
-        /// A species' monoisotopic mass from its resolved isotopes (CSD engine v41), as Classic reads it: at each matched
-        /// charge state whose isotopes are resolved (spacing 1.00335/z at least three isotope tolerances, as v11), the
-        /// tallest peak within the species' own isotope envelope (± 3σ / z about its average-mass m/z) that is a cluster
-        /// member, an isotope neighbour standing within tolerance at ± 1.00335/z, gives the most-abundant mass; less
-        /// averagine's most-abundant-to-monoisotopic difference, that is one estimate. An estimate further than 1.5 Da from
-        /// the average-mass reading's own (average less averagine's offset) is another species' peak and is dropped. The
-        /// mass is the intensity-weighted median of the estimates; null without any (merged isotopes, or a decoy).
-        /// The average mass is good to a few tenths of a dalton, which an average-derived monoisotopic mass carries over
-        /// (T-sim v1.3 R140000_R2_single_high scan 15: 5,193.024 for 5,192.417); a resolved isotope's centroid is good to a
-        /// few ppm, and the tallest one is the one a detection floor never removes.
+        /// A species' monoisotopic mass from its resolved isotopes (CSD engine v41, v46). Resolved charge states are those
+        /// whose spacing 1.00335/z is at least three isotope tolerances (v11). Each proposes an anchor, its tallest peak
+        /// inside the species' own envelope with an isotope neighbour, and each anchor taken as each isotope of averagine's
+        /// pattern gives a candidate monoisotopic mass within <see cref="MaxMonoFromAverage"/> of the average mass's own
+        /// reading. At every resolved charge the candidates' isotope positions are read; the charge counts if its readings
+        /// follow averagine's shape at some candidate (<see cref="MinPatternCosine"/>), and the candidate projecting highest
+        /// onto the pattern over the counted charges wins. Its isotopes there give the mass (intensity-weighted median of
+        /// each reading less its isotope's offset). Null without a resolved, counted charge (merged isotopes, or a decoy).
+        /// v41 took the tallest isotope for averagine's tallest: near the apex two isotopes stand about equally high, so
+        /// peak-height noise put it an isotope off (T-sim v1.3 R140000_R2_single_high: exact in 27 of 44 found
+        /// species-scans; v46: 43).
         /// </summary>
         internal double? MonoisotopicFromResolvedIsotopes(LadderHypothesis h, double[] rawMz, double[] rawIntensity)
         {
             if (h.IsDecoy || rawMz.Length == 0) return null;
             const double spacing = 1.00335483507;
-            int averageIndex = MonoModel.GetMostIntenseMassIndex(h.AverageMass);
-            double averageToMono = MonoModel.GetAllTheoreticalMasses(averageIndex).Zip(MonoModel.GetAllTheoreticalIntensities(averageIndex), (m, y) => m * y).Sum()
-                / MonoModel.GetAllTheoreticalIntensities(averageIndex).Sum() - (MonoModel.GetAllTheoreticalMasses(averageIndex)[0] - MonoModel.GetDiffToMonoisotopic(averageIndex));
+            int modelIndex = MonoModel.GetMostIntenseMassIndex(h.AverageMass);
+            double[] modelMasses = MonoModel.GetAllTheoreticalMasses(modelIndex), modelHeights = MonoModel.GetAllTheoreticalIntensities(modelIndex);
+            double modelMono = modelMasses[0] - MonoModel.GetDiffToMonoisotopic(modelIndex);
+            double averageToMono = modelMasses.Zip(modelHeights, (m, y) => m * y).Sum() / modelHeights.Sum() - modelMono;
             double fromAverage = h.AverageMass - averageToMono;
-            var estimates = new List<(double Mass, double Weight)>();
+            // v46: averagine's pattern by isotope (its offset from the monoisotopic mass), above 1% of its tallest
+            var pattern = modelMasses.Zip(modelHeights, (m, y) => (Offset: m - modelMono, Height: y))
+                .Where(p => p.Height >= 0.01 * modelHeights[0]).OrderBy(p => p.Offset).ToArray();
+
+            // The resolved charge states (spacing 1.00335/z at least three isotope tolerances, as v11), and at each its anchor:
+            // the tallest peak inside the species' own envelope with an isotope neighbour at ± 1.00335/z.
+            var resolved = new List<(int Z, double Tol)>();
+            var anchors = new List<double>(); // each anchor's mass
             foreach (int z in h.Matches.Select(m => m.Charge).Distinct())
             {
                 double centre = h.AverageMass / z + Constants.ProtonMass, d = spacing / z;
                 double isotopeTol = _options.IsotopeTolerancePpm * 1e-6 * centre;
                 if (d < 3 * isotopeTol) continue; // merged or at the edge of resolution: no isotope of its own
+                resolved.Add((z, isotopeTol));
                 double half = OwnEnvelopeHalfWidth(h.AverageMass) / z;
-                int tallest = -1;
+                int anchor = -1;
                 for (int i = LowerBound(rawMz, centre - half); i < rawMz.Length && rawMz[i] <= centre + half; i++)
                 {
-                    if (!(rawIntensity[i] > 0) || (tallest >= 0 && rawIntensity[i] <= rawIntensity[tallest])) continue;
-                    bool neighbour = HasPeakNear(rawMz, rawIntensity, rawMz[i] - d, isotopeTol) || HasPeakNear(rawMz, rawIntensity, rawMz[i] + d, isotopeTol);
-                    if (neighbour) tallest = i;
+                    if (!(rawIntensity[i] > 0) || (anchor >= 0 && rawIntensity[i] <= rawIntensity[anchor])) continue;
+                    if (HasPeakNear(rawMz, rawIntensity, rawMz[i] - d, isotopeTol) || HasPeakNear(rawMz, rawIntensity, rawMz[i] + d, isotopeTol))
+                        anchor = i;
                 }
-                if (tallest < 0) continue;
-                double mostAbundant = z * (rawMz[tallest] - Constants.ProtonMass);
-                int index = MonoModel.GetMostIntenseMassIndex(mostAbundant);
-                double mono = mostAbundant - MonoModel.GetDiffToMonoisotopic(index);
-                if (Math.Abs(mono - fromAverage) > 1.5) continue;
-                estimates.Add((mono, rawIntensity[tallest]));
+                if (anchor >= 0) anchors.Add(z * (rawMz[anchor] - Constants.ProtonMass));
             }
-            return estimates.Count == 0 ? null : WeightedMedian(estimates.Select(e => (e.Mass, e.Weight)).ToList());
+            if (anchors.Count == 0) return null;
+
+            // v46: the anchor is some isotope of the species; each choice puts a candidate monoisotopic mass on the lattice
+            // the scan shows. At every resolved charge the candidate's isotope positions are read (the tallest peak within
+            // the isotope tolerance, or nothing) and projected onto averagine's pattern; the candidate whose projections sum
+            // highest wins. v41 took the tallest isotope for averagine's tallest, and near the apex two isotopes stand about
+            // equally high, so peak-height noise put it one isotope off (T-sim v1.3 R140000_R2_single_high: exact in 27 of
+            // 44 found species-scans). The whole pattern over every resolved charge is not decided by one pair of peaks.
+            // Every charge's anchor proposes candidates; an anchor that is another species' peak puts its lattice beside this
+            // species' isotopes at the other charges, and scores low there (one anchor, at z 24 in scan 27, was 0.84 Da off).
+            var candidates = new List<double>();
+            foreach (double anchorMass in anchors)
+                foreach (var (offset, _) in pattern)
+                {
+                    double mono = anchorMass - offset;
+                    if (Math.Abs(mono - fromAverage) > MaxMonoFromAverage) continue;
+                    if (candidates.Any(m => Math.Abs(m - mono) <= _options.IsotopeTolerancePpm * 1e-6 * mono)) continue;
+                    candidates.Add(mono);
+                }
+            if (candidates.Count == 0) return null;
+
+            // At every resolved charge, each candidate's isotope positions are read (the tallest peak within the isotope
+            // tolerance, or nothing). A charge counts only where its readings follow averagine's shape at some candidate
+            // (cosine at least MinPatternCosine): where another species' states coincide with this one's (a species at a
+            // third of its mass fills every third isotope position at charges 3k; T-sim v1.3 R140000_R2_single_high, 5,600.7
+            // and 16,807.0 Da), the borrowed peaks are tall and follow no envelope. The candidate whose readings project
+            // highest onto the pattern over the counted charges wins.
+            double patternNorm = Math.Sqrt(pattern.Sum(p => p.Height * p.Height));
+            var projections = new double[candidates.Count];
+            var counted = new List<(int Z, double Tol)>();
+            foreach (var (z, tol) in resolved)
+            {
+                var projection = new double[candidates.Count];
+                double bestCosine = 0;
+                for (int c = 0; c < candidates.Count; c++)
+                {
+                    double dot = 0, norm = 0;
+                    foreach (var p in pattern)
+                    {
+                        int i = TallestNear(rawMz, rawIntensity, (candidates[c] + p.Offset) / z + Constants.ProtonMass, tol);
+                        if (i < 0) continue;
+                        dot += rawIntensity[i] * p.Height;
+                        norm += rawIntensity[i] * rawIntensity[i];
+                    }
+                    projection[c] = dot / patternNorm;
+                    if (norm > 0) bestCosine = Math.Max(bestCosine, dot / (Math.Sqrt(norm) * patternNorm));
+                }
+                if (bestCosine < MinPatternCosine) continue;
+                counted.Add((z, tol));
+                for (int c = 0; c < candidates.Count; c++) projections[c] += projection[c];
+            }
+            int winner = Enumerable.Range(0, candidates.Count).MaxBy(c => projections[c]);
+            if (!(projections[winner] > 0)) return null;
+            double bestMono = candidates[winner];
+            // the winner's isotopes at the counted charges give the mass, each its own reading less its offset;
+            // intensity-weighted median
+            var estimates = new List<(double Mass, double Weight)>();
+            foreach (var (z, tol) in counted)
+                foreach (var p in pattern)
+                {
+                    int i = TallestNear(rawMz, rawIntensity, (bestMono + p.Offset) / z + Constants.ProtonMass, tol);
+                    if (i >= 0) estimates.Add((z * (rawMz[i] - Constants.ProtonMass) - p.Offset, rawIntensity[i]));
+                }
+            return estimates.Count == 0 ? null : WeightedMedian(estimates);
+        }
+
+        /// <summary>How far (Da) a monoisotopic reading may lie from the average mass's own (average less averagine's
+        /// offset): a few isotopes, as the average mass is good to a few tenths of a dalton (v46).</summary>
+        internal const double MaxMonoFromAverage = 2.5;
+
+        /// <summary>The cosine a charge state's isotope readings must reach with averagine's pattern, at some candidate, to
+        /// count toward the monoisotopic reading (v46): a clean envelope with per-peak noise reads well above it; peaks at
+        /// every third isotope position (another species' states) reach about 0.6.</summary>
+        internal const double MinPatternCosine = 0.8;
+
+        private static int TallestNear(double[] mz, double[] intensity, double target, double tolerance)
+        {
+            int best = -1;
+            for (int i = LowerBound(mz, target - tolerance); i < mz.Length && mz[i] <= target + tolerance; i++)
+                if (intensity[i] > 0 && (best < 0 || intensity[i] > intensity[best])) best = i;
+            return best;
         }
 
         private static bool HasPeakNear(double[] mz, double[] intensity, double target, double tolerance)

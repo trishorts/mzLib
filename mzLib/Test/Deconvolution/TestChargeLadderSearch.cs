@@ -563,6 +563,25 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void TheIsotopePatternAcrossChargesFixesTheMonoisotopicMassWhereTheTallestIsotopeIsAmbiguous()
+        {
+            // T-sim v1.3 R140000_R2_single_high, scan 27: v41 read single_4 (16,806.9686) and single_5 (5,600.7058) one
+            // isotope high. Near an envelope's apex two isotopes stand at nearly equal height, and peak-height noise decides
+            // which is tallest; over the scenario v41's reading was exact in 27 of 44 found species-scans. The whole
+            // averagine pattern, scored at every resolved charge state, is not decided by one pair of peaks.
+            var (mz, y) = TSimScan("TSim_v1_3_R140000_R2_single_high_scan27.tsv");
+
+            var found = new ChargeLadderSearch(V0 with { ResolvingPowerAt200 = 140_000 }).Find(mz, y);
+
+            string all = string.Join(", ", found.Select(h => $"{h.AverageMass:F2}/{h.MonoisotopicMass:F4}"));
+            foreach (var (avg, mono) in new[] { (16_817.44, 16_806.9686), (5_604.20, 5_600.7058) })
+            {
+                var h = found.Single(x => Math.Abs(x.AverageMass - avg) < 3);
+                Assert.That(h.MonoisotopicMass, Is.EqualTo(mono).Within(10e-6 * mono), all);
+            }
+        }
+
+        [Test]
         public void MergedIsotopesLeaveTheMonoisotopicMassToTheAverageMass()
         {
             // At 17.5k the R3a family's charge states are merged: no isotope stands on its own, so no monoisotopic reading.
