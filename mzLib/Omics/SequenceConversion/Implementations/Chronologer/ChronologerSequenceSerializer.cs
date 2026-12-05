@@ -360,7 +360,8 @@ public class ChronologerSequenceSerializer : SequenceSerializerBase
                 return slot;
             }
 
-            // N-terminal modification not recognized (or a cyclization's mass on a residue that cannot cyclize so)            handled = false;
+            // N-terminal modification not recognized (or a cyclization's mass on a residue that cannot cyclize so)
+            handled = false;
             warnings.AddIncompatibleItem($"N-terminal: {mod.OriginalRepresentation}");
             warnings.AddWarning($"Unrecognized N-terminal modification: {mod.OriginalRepresentation}");
             
