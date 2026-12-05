@@ -582,6 +582,24 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void AHalfOfAFamilyReadApartIsJudgedAgainstItsWholeWindows()
+        {
+            // T-sim v1.2 R7500_R3b_family_high, scan 5: at 7.5k the family's forms are merged; v40 reads the base (65,418.4
+            // Da) and its oxidised form (65,434.4) apart, each taking only its own peaks within half the gap, and the blend's
+            // leftovers at the family's even charge states read as its half, 32,712.3 Da (score 1.5e7), accepted first. The
+            // half rule compared its whole windows with the double's windows of half the gap, so the half seemed to carry
+            // its own (median share 0.76). At 7.5k z 21-30, 10 of v47's 13 false targets were such halves, and the cell's
+            // FDP at q 5% was 6.4% (A5).
+            var (mz, y) = TSimScan("TSim_v1_2_R7500_R3b_family_high_scan5.tsv");
+
+            var masses = new ChargeLadderSearch(V0 with { ResolvingPowerAt200 = 7_500 }).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 65_418.36) < 3), Is.True, "the base: " + all);
+            Assert.That(masses.Any(x => x > 32_690 && x < 32_730), Is.False, "the family's half: " + all);
+        }
+
+        [Test]
         public void AtHighChargeTheWalkExpectsTheTextbookSpacingSoAFamilyIsNotReadAChargeLow()
         {
             // T-sim v1.2 R70000_R3a_family_high, scan 12: v47 reported 39,110-39,219 Da at z 52-61, the family's clusters
