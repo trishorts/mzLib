@@ -499,6 +499,23 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void KnowingTheResolvingPowerAFamilyIsNotReadAChargeLow()
+        {
+            // T-sim v1.2 R70000_R3a_family_high, scan 13: a 39,846.7 Da base with four forms (-18 to +80 Da). At 70k and
+            // z 50-57 isotopes sit about an instrument width apart, where v39's walk expects pulled-together spacing: the
+            // base's z 53 cluster walked at z 52 (39,102 Da), and v39's evaluation reported 39,110-39,231 Da in the family
+            // scenarios at 70k from such clusters (precision 90.6 -> 73.4%). Later candidates leave those charges to the
+            // ladder; this keeps it so.
+            var (mz, y) = TSimScan("TSim_v1_2_R70000_R3a_family_high_scan13.tsv");
+
+            var masses = new ChargeLadderSearch(V0 with { ResolvingPowerAt200 = 70_000 }).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => x > 39_050 && x < 39_300), Is.False, "the family a charge low: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 39_846.68) < 3), Is.True, "the base: " + all);
+        }
+
+        [Test]
         public void InADenseForestAThirdOfProteinAgIsNotReported()
         {
             // PXD059108 SunLab run 1, scan 1690: v38 reported 16,822.03 (z 16, score 1.8e8), a third of Protein AG
