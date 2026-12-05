@@ -455,6 +455,17 @@ namespace MassSpectrometry
         /// <summary>Whether a mass lies inside an accepted species' own isotope envelope (CSD engine v17).</summary>
         internal static bool WithinOwnEnvelope(double mass, double accepted) => Math.Abs(mass - accepted) <= OwnEnvelopeHalfWidth(accepted);
 
+        /// <summary>
+        /// The highest charge a series at this mass is read at (CSD engine v44): <see cref="ChargeLadderOptions.MaxCharge"/>
+        /// within the reported mass range, and above it (v15 searches to twice the range) the charge that reaches the same
+        /// lowest m/z, MaxMass / MaxCharge (533 Th at the v0 parameters). A species above the range has charges above
+        /// the limit; capped there, it left them for its fractions (T-sim v1.3 holdout R140000_R3b_trap_high: a 121 kDa
+        /// dimer to z 240, accepted over z 41-150, and its third reported at 40,432 Da over dimer z 153-243).
+        /// </summary>
+        internal int MaxChargeFor(double mass) => mass <= _options.MaxMass
+            ? _options.MaxCharge
+            : (int)Math.Floor(_options.MaxCharge * mass / _options.MaxMass);
+
         /// <summary>The accepted species within the reported mass range (v15: the search reaches beyond it).</summary>
         private List<LadderHypothesis> Reported(List<LadderHypothesis> accepted) =>
             accepted.Where(h => h.AverageMass <= _options.MaxMass).ToList();
@@ -779,11 +790,12 @@ namespace MassSpectrometry
                 if (!(intensity[i] > 0)) continue;
                 // A resolved isotope cluster knows its charge and votes only there (v4).
                 int zFrom = Label(featureCharge[i]) > 0 ? Label(featureCharge[i]) : _options.MinCharge;
-                int zTo = Label(featureCharge[i]) > 0 ? Label(featureCharge[i]) : _options.MaxCharge;
+                int zTo = Label(featureCharge[i]) > 0 ? Label(featureCharge[i]) : MaxChargeFor(_options.SearchMaxMass);
                 for (int z = zFrom; z <= zTo; z++)
                 {
                     double mass = (z + offset) * (mz[i] - Constants.ProtonMass);
-                    if (mass < _options.MinMass || mass > _options.SearchMaxMass) continue;
+                    if (mass > _options.SearchMaxMass) break; // the mass grows with z
+                    if (mass < _options.MinMass || z > MaxChargeFor(mass)) continue;
                     int b = (int)((Math.Log(mass) - lnMin) / delta);
                     vote[b] += intensity[i];
                     massVote[b] += intensity[i] * mass;
@@ -1094,7 +1106,8 @@ namespace MassSpectrometry
         {
             var all = new List<(int Charge, int PeakIndex)>();
             var abstaining = new HashSet<int>();
-            for (int z = _options.MinCharge; z <= _options.MaxCharge; z++)
+            int zMax = MaxChargeFor(mass);
+            for (int z = _options.MinCharge; z <= zMax; z++)
             {
                 double target = mass / (z + offset) + Constants.ProtonMass;
                 double tol = target * (relativeTolerance ?? _options.RelativeTolerance);
@@ -1114,6 +1127,10 @@ namespace MassSpectrometry
                 }
                 if (best >= 0) all.Add((z, best));
                 else if (sawClaimed) abstaining.Add(z);
+                // v44: above the charge limit a series goes on only while it holds every charge. A species there has its
+                // own peaks at each one; a double read over its half's peaks finds them only at even charges, and bridging
+                // the odd ones took the half's every charge state (a 111 kDa phantom double of 55.7 kDa).
+                else if (z > _options.MaxCharge) break;
             }
 
             List<(int, int)> bestRun = new(), run = new();

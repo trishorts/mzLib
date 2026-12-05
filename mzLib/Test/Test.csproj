@@ -111,10 +111,16 @@
     <None Update="Deconvolution\TestData\TSim_R140000_R3a_single_pierce_scan8.tsv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Update="Deconvolution\TestData\PXD059108_SunLab1_scan1690.tsv">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Update="Deconvolution\TestData\PXD059108_SunLab1_scan1432.tsv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Update="Deconvolution\TestData\TSim_v1_3_R140000_R2_single_high_scan15.tsv">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Update="Deconvolution\TestData\TSim_v1_3_holdout_R140000_R3b_trap_high_scan17.tsv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
     <None Update="Deconvolution\TestData\TSim_v1_3_holdout_R17500_R3a_family_high_scan15.tsv">

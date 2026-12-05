@@ -469,6 +469,36 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ASpeciesAboveTheReportedRangeClaimsChargesAboveTheChargeLimit()
+        {
+            // T-sim v1.3 holdout R140000_R3b_trap_high, scan 17 (opened at G2): a 60,660 Da monomer and its 121,297 Da dimer,
+            // whose charge states run to about z 240 (m/z 500). v15 searches up to twice the reported range so a species
+            // above it claims its own peaks, but only to z 150: the dimer was accepted over z 41-150 and its states above
+            // 150 were left for its third, reported at 40,432 Da over z 51-81 (dimer z 153-243). G2: 14 of the engine's
+            // 21 harmonic reports at 140k R3b were this third, and B1's artifact rule failed there.
+            var (mz, y) = TSimScan("TSim_v1_3_holdout_R140000_R3b_trap_high_scan17.tsv");
+
+            var masses = new ChargeLadderSearch(V0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 60_660.18) < 3), Is.True, "the monomer: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 40_432.2) < 15), Is.False, "a third of the dimer: " + all);
+        }
+
+        [Test]
+        public void InADenseForestAThirdOfProteinAgIsNotReported()
+        {
+            // PXD059108 SunLab run 1, scan 1690: v38 reported 16,822.03 (z 16, score 1.8e8), a third of Protein AG
+            // (50,459.74 Da), with one charge state of its own.
+            var (mz, y) = TSimScan("PXD059108_SunLab1_scan1690.tsv");
+
+            var masses = new ChargeLadderSearch(V0).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 16_822.03) < 10), Is.False, "a third of Protein AG: " + all);
+        }
+
+        [Test]
         public void InADenseForestChanceClustersDoNotMakeAThirdOfAProteinCertain()
         {
             // PXD059108 SunLab run 1, scan 1432 (CE-MS of the Pierce standard; opened at G2): 11,437 centroids, about 28 per
@@ -996,7 +1026,7 @@ namespace Test.Deconvolution
 
             // The dimer's even charge states land on M's peaks (2M is 17 Da short of 2·M here, as in T-sim), so M's mass is
             // pulled a few daltons; that is overlap, not this test's subject.
-            Assert.That(found.Count(h => Math.Abs(h.AverageMass - 55_707.3) < 10), Is.EqualTo(1), list);
+            Assert.That(found.Count(h => Math.Abs(h.AverageMass - 55_707.3) < 10), Is.EqualTo(1), "M: " + list);
             Assert.That(found.All(h => h.AverageMass <= 80_000), Is.True, "nothing above MaxMass is reported: " + list);
             foreach (int n in new[] { 3, 5, 7 })
                 Assert.That(found.Where(h => Math.Abs(h.AverageMass - dimer / n) < 20), Is.Empty, $"2M/{n}: " + list);
