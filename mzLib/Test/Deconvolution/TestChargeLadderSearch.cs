@@ -581,6 +581,22 @@ namespace Test.Deconvolution
             }
         }
 
+        [TestCase("TSim_v1_2_R70000_R3b_mix_pierce_scan27.tsv", 70_000, 22_080.0, 22_105.0)]
+        public void AThirdOfASpeciesIsNotASpecies(string scan, int resolvingPower, double thirdLo, double thirdHi)
+        {
+            // T-sim v1.2 R70000_R3b_mix_pierce scan 27 reported 22,091.5 Da, a third of mix_7 (66,286.8). A third X of M reads
+            // M's charge states 3k, and M's 3k - 1 and 3k + 1 are its neighbours; the half rule (v28-v32, v51, v52) judged
+            // halves only. Thirds were the largest harmonic class on v51 (48 of 83 harmonic reports on T-sim v1.2, against 24
+            // halves). Not every third yields: R140000_R2_mix_pierce scan 26's 9,151.2 Da (a third of 27,457.7) reads more
+            // at its triple's 3k states than the triple's gappy ladder shows at 3k +- 1 (median share 0.75), and stands.
+            var (mz, y) = TSimScan(scan);
+
+            var masses = new ChargeLadderSearch(V0 with { ResolvingPowerAt200 = resolvingPower }).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => x > thirdLo && x < thirdHi), Is.False, "a third: " + all);
+        }
+
         [TestCase("TSim_v1_2_R140000_R2_mix_pierce_scan21.tsv", 140_000, 13_700.0, 13_760.0, 27_457.7)]
         [TestCase("TSim_v1_2_R35000_R3b_mix_pierce_scan15.tsv", 35_000, 28_250.0, 28_300.0, 57_618.9)]
         public void AHalfWhoseDoubleOtherSpeciesConsumedIsItsShadow(string scan, int resolvingPower, double halfLo, double halfHi, double kept)

@@ -114,6 +114,9 @@
     <None Update="Deconvolution\TestData\PXD059108_SunLab1_scan1408.tsv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Update="Deconvolution\TestData\TSim_v1_2_R70000_R3b_mix_pierce_scan27.tsv">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Update="Deconvolution\TestData\TSim_v1_2_R140000_R2_mix_pierce_scan21.tsv">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>

@@ -178,7 +178,7 @@ namespace MassSpectrometry
                 for (int k = 0; k < contenders.Count; k++) index[pool[k]] = contenders[k];
                 Func<LadderHypothesis, LadderHypothesis?> validate = h => Valid(index[h]) ? cached[index[h]] : null;
                 best = PreferDimerTarget(best, mz, residual, intensity, fz, claimed, accepted, maxLog);
-                var preferred = PreferParentOfHalf(best, pool, mz, residual, intensity, fz, claimed, accepted, maxLog, validate);
+                var preferred = PreferParentOfFraction(best, pool, mz, residual, intensity, fz, claimed, accepted, maxLog, validate);
                 if (preferred == null) { spent.Add(best); continue; } // v51: an accepted double's leftover is set aside
                 best = preferred;
                 accepted.Add(best);
@@ -504,12 +504,14 @@ namespace MassSpectrometry
         /// with its null probability and passing; null when the pool holds only valid contenders.</param>
         /// <returns>The winner, its double, or null (v51): the winner is the leftover of a double already accepted, and is set
         /// aside rather than accepted.</returns>
+        /// <param name="factor">2 for a half (v28-v32, v51, v52); 3 for a third (v53), judged the same way against its triple's
+        /// neighbours 3k - 1 and 3k + 1.</param>
         private LadderHypothesis? PreferParentOfHalf(LadderHypothesis best, List<LadderHypothesis> pool, double[] mz, double[] residual,
             double[] intensity, int[] featureCharge, bool[] claimed, List<LadderHypothesis> accepted, double maxLog,
-            Func<LadderHypothesis, LadderHypothesis?>? validate = null)
+            Func<LadderHypothesis, LadderHypothesis?>? validate = null, int factor = 2)
         {
-            if (best.IsDecoy || 2 * best.AverageMass > _options.SearchMaxMass) return best;
-            double twice = 2 * best.AverageMass;
+            if (best.IsDecoy || factor * best.AverageMass > _options.SearchMaxMass) return best;
+            double twice = factor * best.AverageMass;
             LadderHypothesis? parent = null;
             foreach (double start in new[] { twice, twice * (1 - _options.RelativeTolerance), twice * (1 + _options.RelativeTolerance) })
             {
@@ -535,7 +537,7 @@ namespace MassSpectrometry
             {
                 var halfWhole = Refine(best.AverageMass, mz, intensity, intensity, featureCharge, null, null, false, _options.RelativeTolerance);
                 var doubleWhole = Refine(acceptedDouble.AverageMass, mz, intensity, intensity, featureCharge, null, null, false, _options.RelativeTolerance);
-                return halfWhole != null && doubleWhole != null && CarriesLittleOfItsOwn(halfWhole, doubleWhole, intensity) ? null : best;
+                return halfWhole != null && doubleWhole != null && CarriesLittleOfItsOwn(halfWhole, doubleWhole, intensity, factor) ? null : best;
             }
             // v52: no double stands on the residual, but one may on the unsubtracted spectrum: other species accepted first
             // took its peaks, and the half reads the leftovers at its even charges (T-sim v1.2 R140000_R2_mix_pierce scan 21:
@@ -552,7 +554,7 @@ namespace MassSpectrometry
                     var h = Refine(start, mz, intensity, intensity, featureCharge, null, null, false, _options.RelativeTolerance);
                     if (h != null && h.LogNullProbability <= maxLog && h.Score > 0 && (doubleWhole == null || h.Score > doubleWhole.Score)) doubleWhole = h;
                 }
-                return doubleWhole != null && CarriesLittleOfItsOwn(best, doubleWhole, residual) ? null : best;
+                return doubleWhole != null && CarriesLittleOfItsOwn(best, doubleWhole, residual, factor) ? null : best;
             }
             // v51: like with like. The winner's readings are whole windows; a double read apart from a second species (v40)
             // reads windows of half the gap between them, so its odd neighbours read low and a half of the pair seemed to
@@ -562,25 +564,43 @@ namespace MassSpectrometry
             var judge = parent.SecondSpeciesMass is null ? parent
                 : Refine(parent.AverageMass, mz, residual, intensity, featureCharge, claimed, null, false, _options.RelativeTolerance) ?? parent;
             // v32: the double may itself be a half (a quarter wins, its double is the half), so the double faces the same
-            // test. Each step doubles the mass, so the chain ends by the search's mass limit.
-            return CarriesLittleOfItsOwn(best, judge, residual)
+            // test. Each step doubles the mass, so the chain ends by the search's mass limit. A third's triple (v53) faces the
+            // half test.
+            return CarriesLittleOfItsOwn(best, judge, residual, factor)
                 ? PreferParentOfHalf(parent, pool, mz, residual, intensity, featureCharge, claimed, accepted, maxLog, validate)
                 : best;
         }
 
-        /// <summary>Whether a winner X carries little of its own above its double M's envelope (v28, v30): at X's charge
-        /// states k inside M's range, the share 1 - sqrt(M(2k - 1)·M(2k + 1)) / X(k) has a median under
+        /// <summary>
+        /// The half rule, then the third rule (CSD engine v53): a winner that stands against its double is judged against its
+        /// triple the same way. A third X of M reads M's charge states 3k; M's 3k - 1 and 3k + 1 are its neighbours there.
+        /// Thirds were the largest harmonic class on v51 (T-sim v1.2: 48 of 83 harmonic reports, 24 halves), and the half rule
+        /// judged halves only (R140000_R2_mix_pierce scan 26: 9,151.2 Da, a third of 27,457.7; R70000_R3b_mix_pierce scan 27:
+        /// 22,091.5 Da, a third of 66,286.8).
+        /// </summary>
+        private LadderHypothesis? PreferParentOfFraction(LadderHypothesis best, List<LadderHypothesis> pool, double[] mz, double[] residual,
+            double[] intensity, int[] featureCharge, bool[] claimed, List<LadderHypothesis> accepted, double maxLog,
+            Func<LadderHypothesis, LadderHypothesis?>? validate = null)
+        {
+            var preferred = PreferParentOfHalf(best, pool, mz, residual, intensity, featureCharge, claimed, accepted, maxLog, validate);
+            return ReferenceEquals(preferred, best)
+                ? PreferParentOfHalf(best, pool, mz, residual, intensity, featureCharge, claimed, accepted, maxLog, validate, factor: 3)
+                : preferred;
+        }
+
+        /// <summary>Whether a winner X carries little of its own above its multiple M's envelope (v28, v30; v53 for f = 3): at
+        /// X's charge states k inside M's range, the share 1 - sqrt(M(fk - 1)·M(fk + 1)) / X(k) has a median under
         /// <see cref="HalfOwnShare"/>, over at least three such states and <see cref="HalfCoverage"/> of them.</summary>
-        private static bool CarriesLittleOfItsOwn(LadderHypothesis best, LadderHypothesis parent, double[] intensity)
+        private static bool CarriesLittleOfItsOwn(LadderHypothesis best, LadderHypothesis parent, double[] intensity, int factor = 2)
         {
             var parentAt = Readings(parent, intensity);
             var shares = new List<double>();
             int inside = 0;
             foreach (var (z, y) in Readings(best, intensity))
             {
-                if (2 * z - 1 < parent.MinCharge || 2 * z + 1 > parent.MaxCharge) continue;
+                if (factor * z - 1 < parent.MinCharge || factor * z + 1 > parent.MaxCharge) continue;
                 inside++;
-                if (y > 0 && parentAt.TryGetValue(2 * z - 1, out var below) && parentAt.TryGetValue(2 * z + 1, out var above))
+                if (y > 0 && parentAt.TryGetValue(factor * z - 1, out var below) && parentAt.TryGetValue(factor * z + 1, out var above))
                     shares.Add(1 - Math.Sqrt(below * above) / y);
             }
             if (shares.Count < 3 || shares.Count < HalfCoverage * inside) return false;
@@ -699,7 +719,7 @@ namespace MassSpectrometry
                 }
                 if (best == null) break;
                 best = PreferDimerTarget(best, mz, residual, intensity, fz, claimed, accepted, maxLog);
-                var preferred = PreferParentOfHalf(best, contenders, mz, residual, intensity, fz, claimed, accepted, maxLog);
+                var preferred = PreferParentOfFraction(best, contenders, mz, residual, intensity, fz, claimed, accepted, maxLog);
                 if (preferred == null) { spent.Add(best); continue; }
                 best = preferred;
                 accepted.Add(best);
@@ -807,7 +827,7 @@ namespace MassSpectrometry
                         if (best == null || c0.Score > best.Score) best = c0;
                     }
                     if (best == null) break;
-                    var preferred = PreferParentOfHalf(best, pool, fmz, fy, spectrum, fz, claimed, accepted, maxLog);
+                    var preferred = PreferParentOfFraction(best, pool, fmz, fy, spectrum, fz, claimed, accepted, maxLog);
                     if (preferred == null) { spent.Add(best); continue; }
                     best = preferred;
                     accepted.Add(best);
