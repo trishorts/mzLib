@@ -50,6 +50,42 @@ public class ChronologerRetentionTimePredictor : RetentionTimePredictor
         _slotSerializer = new ChronologerSequenceSerializer(lookup: null, userSlots);
     }
 
+    /// <summary>The modification-aware weights shipped beside the published ones, and the slot map they were trained with.</summary>
+    internal const string PtmWeightsFile = "Chronologer_PTM_20261204_TorchSharp.dat";
+    internal const string PtmSlotsFile = "Chronologer_PTM_20261204.slots.tsv";
+    internal const string PtmIrtMapFile = "Chronologer_PTM_20261204.irt_map.tsv";
+
+    /// <summary>
+    /// Chronologer fine-tuned for modified peptides: the published weights trained further on about 740,000 peptidoforms
+    /// from 159 public deposits (reanalysed by MetaMorpheus), with user slots for modifications the published alphabet
+    /// lacks. Those are deamidation (N, Q), carbamylation (N-terminus, K, R), hydroxylation (P, K, N), ammonia loss (N),
+    /// citrullination (R) and TMTpro (N-terminus, K).
+    /// <para>
+    /// On held-out deposits from other labs it predicts every one of those classes, where the published weights refuse
+    /// them, and it predicts unmodified peptides as accurately as the published weights. Its error on a modified class
+    /// is still larger than on unmodified peptides, from about 1.1 times (oxidation, acetylation) to about 2.5 times
+    /// (methylation, phosphorylation, citrullination).
+    /// </para>
+    /// </summary>
+    /// <param name="sequenceHandlingMode">What to do with a modification neither the alphabet nor a slot covers.</param>
+    public static ChronologerRetentionTimePredictor CreatePtm(
+        SequenceConversionHandlingMode sequenceHandlingMode = SequenceConversionHandlingMode.RemoveIncompatibleElements) =>
+        new(sequenceHandlingMode, Chronologer.ExtractEmbedded(PtmWeightsFile), ChronologerUserSlots.ParseTsv(Chronologer.ReadEmbeddedText(PtmSlotsFile)));
+
+    /// <summary>
+    /// <see cref="CreatePtm"/> on Prosit 2025's iRT scale: its % acetonitrile read through the monotone map shipped with
+    /// these weights (fitted against Prosit 2025 40PTM on unmodified peptides), so a spectral library built with it stays
+    /// on the iRT scale the rest of the library and the search assume. A retrained model needs its own map.
+    /// </summary>
+    /// <param name="sequenceHandlingMode">What to do with a modification neither the alphabet nor a slot covers.</param>
+    public static MappedRetentionTimePredictor CreatePtmOnIrtScale(
+        SequenceConversionHandlingMode sequenceHandlingMode = SequenceConversionHandlingMode.RemoveIncompatibleElements)
+    {
+        var map = MappedRetentionTimePredictor.ParseMapTable(Chronologer.ReadEmbeddedText(PtmIrtMapFile), out string provenance);
+        return new MappedRetentionTimePredictor(CreatePtm(sequenceHandlingMode), map, "ChronologerPtm (iRT, mapped onto Prosit 2025)",
+            $"weights: {PtmWeightsFile}; map: {PtmIrtMapFile}. {provenance}", ownsInner: true);
+    }
+
     /// <summary>The slot-aware serializer of a fine-tuned model; null for the published weights.</summary>
     private readonly ChronologerSequenceSerializer? _slotSerializer;
 
