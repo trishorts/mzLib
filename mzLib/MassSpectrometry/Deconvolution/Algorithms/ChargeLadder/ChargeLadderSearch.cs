@@ -142,27 +142,42 @@ namespace MassSpectrometry
             var cached = new List<LadderHypothesis?>(new LadderHypothesis?[candidates.Count]);
             var touched = new List<HashSet<int>?>(new HashSet<int>?[candidates.Count]);
             var dirty = Enumerable.Repeat(true, candidates.Count).ToList();
+            // The null probability, most of a refinement's cost in a dense scan, is read only where the selection needs it:
+            // contenders in score order until one passes, and the contenders the half rule weighs (v48). A cached
+            // refinement's inputs (its windows' residuals and claims) are unchanged until it is marked dirty, so the
+            // reading is the one an eager refinement would have made, and the selection is unchanged.
             for (int round = 0; round < MaxSpecies; round++)
             {
                 LadderHypothesis? best = null;
-                var pool = new List<LadderHypothesis>();
+                var contenders = new List<int>();
                 for (int c = 0; c < candidates.Count; c++)
                 {
                     if (dirty[c])
                     {
                         touched[c] = new HashSet<int>();
-                        cached[c] = Refine(candidates[c].Mass, mz, residual, intensity, fz, claimed, touched[c], candidates[c].Decoy);
+                        cached[c] = Refine(candidates[c].Mass, mz, residual, intensity, fz, claimed, touched[c], candidates[c].Decoy, deferNull: true);
                         dirty[c] = false;
                     }
                     var h = cached[c];
-                    if (h == null || h.LogNullProbability > maxLog || h.Score <= 0) continue;
+                    if (h == null || h.Score <= 0) continue;
                     if (AlreadyAccepted(accepted, h)) continue;
-                    pool.Add(h);
-                    if (best == null || h.Score > best.Score) best = h;
+                    contenders.Add(c);
                 }
+                bool Valid(int c)
+                {
+                    cached[c] = WithNull(cached[c]!, mz, residual, intensity, claimed);
+                    return cached[c]!.LogNullProbability <= maxLog;
+                }
+                // OrderByDescending is stable: among equal scores the earlier candidate wins, as the eager loop's did
+                foreach (int c in contenders.OrderByDescending(c => cached[c]!.Score))
+                    if (Valid(c)) { best = cached[c]; break; }
                 if (best == null) break;
+                var pool = contenders.Select(c => cached[c]!).ToList();
+                var index = new Dictionary<LadderHypothesis, int>(ReferenceEqualityComparer.Instance);
+                for (int k = 0; k < contenders.Count; k++) index[pool[k]] = contenders[k];
+                Func<LadderHypothesis, LadderHypothesis?> validate = h => Valid(index[h]) ? cached[index[h]] : null;
                 best = PreferDimerTarget(best, mz, residual, intensity, fz, claimed, accepted, maxLog);
-                best = PreferParentOfHalf(best, pool, mz, residual, intensity, fz, claimed, accepted, maxLog);
+                best = PreferParentOfHalf(best, pool, mz, residual, intensity, fz, claimed, accepted, maxLog, validate);
                 accepted.Add(best);
                 var changed = Subtract(best, mz, intensity, residual, fz, claimed);
                 for (int c = 0; c < candidates.Count; c++)
@@ -482,8 +497,11 @@ namespace MassSpectrometry
         /// either end of its relative tolerance, and of any target contender within M's own envelope: X's mass error doubles in
         /// M, and a refinement keeps to the nearest of M's fixed points (scan 28: mix_7 refines to 35,028.55 Da from twice its
         /// half and to 35,034.70, its true mass and the better score, from 2X(1 + tolerance)).</param>
+        /// <param name="validate">When given, the pool is unvalidated (v48): a member counts only if this returns it read
+        /// with its null probability and passing; null when the pool holds only valid contenders.</param>
         private LadderHypothesis PreferParentOfHalf(LadderHypothesis best, List<LadderHypothesis> pool, double[] mz, double[] residual,
-            double[] intensity, int[] featureCharge, bool[] claimed, List<LadderHypothesis> accepted, double maxLog)
+            double[] intensity, int[] featureCharge, bool[] claimed, List<LadderHypothesis> accepted, double maxLog,
+            Func<LadderHypothesis, LadderHypothesis?>? validate = null)
         {
             if (best.IsDecoy || 2 * best.AverageMass > _options.SearchMaxMass) return best;
             double twice = 2 * best.AverageMass;
@@ -494,7 +512,11 @@ namespace MassSpectrometry
                 if (h != null && h.LogNullProbability <= maxLog && h.Score > 0 && (parent == null || h.Score > parent.Score)) parent = h;
             }
             foreach (var h in pool)
-                if (!h.IsDecoy && WithinOwnEnvelope(h.AverageMass, twice) && (parent == null || h.Score > parent.Score)) parent = h;
+                if (!h.IsDecoy && WithinOwnEnvelope(h.AverageMass, twice) && (parent == null || h.Score > parent.Score))
+                {
+                    var read = validate == null ? h : validate(h);
+                    if (read != null) parent = read;
+                }
             if (parent == null || AlreadyAccepted(accepted, parent)) return best;
             var parentAt = Readings(parent, residual);
             var shares = new List<double>();
@@ -511,7 +533,7 @@ namespace MassSpectrometry
             double median = shares.Count % 2 == 1 ? shares[shares.Count / 2] : 0.5 * (shares[shares.Count / 2 - 1] + shares[shares.Count / 2]);
             // v32: the double may itself be a half (a quarter wins, its double is the half), so the double faces the same
             // test. Each step doubles the mass, so the chain ends by the search's mass limit.
-            return median < HalfOwnShare ? PreferParentOfHalf(parent, pool, mz, residual, intensity, featureCharge, claimed, accepted, maxLog) : best;
+            return median < HalfOwnShare ? PreferParentOfHalf(parent, pool, mz, residual, intensity, featureCharge, claimed, accepted, maxLog, validate) : best;
         }
 
         /// <summary>The share of its own a winning target needs at its charge states, above its double's envelope, to keep its
@@ -949,8 +971,10 @@ namespace MassSpectrometry
         /// <param name="decoy">Refine on the decoy lattice: label z stands for charge z + ½.</param>
         /// <param name="windowTolerance">The relative half-width of every charge window (null: the configured tolerance). Set
         /// only when a second species shares the windows (v40), to keep this one's reading to its own peaks.</param>
+        /// <param name="deferNull">Leave the null probability NaN, to be read by <see cref="WithNull"/> when the selection
+        /// needs it (two charge-certain clusters still give −∞ at once); a split series is read in full.</param>
         private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, double[] spectrum, int[] featureCharge,
-            bool[]? claimed, HashSet<int>? touched, bool decoy, double? windowTolerance = null)
+            bool[]? claimed, HashSet<int>? touched, bool decoy, double? windowTolerance = null, bool deferNull = false)
         {
             double offset = Offset(decoy);
             double rel = windowTolerance ?? _options.RelativeTolerance;
@@ -1006,6 +1030,7 @@ namespace MassSpectrometry
             // single peaks, so it reads the matched peaks themselves.
             double logNull = matches.Count(m => Certain(featureCharge[m.PeakIndex], m.Charge)) >= 2
                 ? double.NegativeInfinity
+                : deferNull ? double.NaN
                 : LogNullProbability(mass, zLo, zHi, abstaining, matches.Select(m => intensity[m.PeakIndex]).ToList(), mz, spectrum, offset);
             // The reported (apex) charge stays the tallest matched peak's (v29): it sets each report's charge stratum for the
             // calibrated FDR, which was designed and measured on it, and v27's move to the largest window moved reports
@@ -1142,6 +1167,28 @@ namespace MassSpectrometry
             return weight1 >= weight2 ? (c1, gap / 2, c2) : (c2, gap / 2, c1);
         }
 
+        /// <summary>A refinement read with its null probability, if it was deferred (v48): its windows' abstentions and matched
+        /// residuals are read as <see cref="Refine"/> reads them, unchanged since while the refinement is not dirty.</summary>
+        private LadderHypothesis WithNull(LadderHypothesis h, double[] mz, double[] residual, double[] spectrum, bool[]? claimed)
+        {
+            if (!double.IsNaN(h.LogNullProbability)) return h;
+            double offset = Offset(h.IsDecoy), rel = _options.RelativeTolerance, mass = h.AverageMass;
+            int zLo = h.Matches.Min(m => m.Charge), zHi = h.Matches.Max(m => m.Charge);
+            var abstaining = new HashSet<int>();
+            if (claimed != null)
+            {
+                var matched = h.Matches.Select(m => m.Charge).ToHashSet();
+                for (int z = zLo; z <= zHi; z++)
+                {
+                    if (matched.Contains(z)) continue;
+                    double target = mass / (z + offset) + Constants.ProtonMass, tol = target * rel;
+                    for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
+                        if (claimed[i]) { abstaining.Add(z); break; }
+                }
+            }
+            return h with { LogNullProbability = LogNullProbability(mass, zLo, zHi, abstaining, h.Matches.Select(m => residual[m.PeakIndex]).ToList(), mz, spectrum, offset) };
+        }
+
         /// <summary>
         /// ln P that peaks scattered at random would give the series' hits. For a threshold T, a charge window of width
         /// 2·tolerance·(m/z) holds a peak at least as intense as T with probability 1 − exp(−ρ_T·width), where ρ_T is the
@@ -1171,11 +1218,16 @@ namespace MassSpectrometry
                 double z = windows[w] + offset;
                 double target = mass / z + Constants.ProtonMass;
                 double own = Math.Min(halfWindow * 0.9, ownMass / z + _options.RelativeTolerance * target);
-                var near = new List<double>();
-                for (int i = LowerBound(mz, target - halfWindow); i < mz.Length && mz[i] < target + halfWindow; i++)
-                    if (Math.Abs(mz[i] - target) >= own && intensity[i] > 0) near.Add(intensity[i]);
-                near.Sort();
-                neighbours.Add(near.ToArray());
+                // counted first, then filled and sorted in place: no list growth or copy (a dense scan has ~560 per window)
+                int from = LowerBound(mz, target - halfWindow), count = 0;
+                for (int i = from; i < mz.Length && mz[i] < target + halfWindow; i++)
+                    if (Math.Abs(mz[i] - target) >= own && intensity[i] > 0) count++;
+                var near = new double[count];
+                count = 0;
+                for (int i = from; i < mz.Length && mz[i] < target + halfWindow; i++)
+                    if (Math.Abs(mz[i] - target) >= own && intensity[i] > 0) near[count++] = intensity[i];
+                Array.Sort(near);
+                neighbours.Add(near);
                 widths[w] = 2 * _options.RelativeTolerance * target;
                 spans[w] = 2 * (halfWindow - own);
             }
@@ -1383,10 +1435,19 @@ namespace MassSpectrometry
             double lo = lines[0].Item1 - 4 * sigma, hi = lines[^1].Item1 + 4 * sigma, step = Math.Min(sigma, d) / 20;
             int n = (int)((hi - lo) / step) + 1;
             var y = new double[n];
+            // v48: only the lines within 8σ of x contribute (u² < 64); x rises, so the first of them only moves right. The same
+            // terms in the same order as testing every line.
+            int first = 0;
             for (int k = 0; k < n; k++)
             {
                 double x = lo + k * step, sum = 0;
-                foreach (var (c, w) in lines) { double u = (x - c) / sigma; if (u * u < 64) sum += w * Math.Exp(-0.5 * u * u); }
+                while (first < lines.Length && (x - lines[first].Item1) / sigma >= 8) first++;
+                for (int l = first; l < lines.Length; l++)
+                {
+                    double u = (x - lines[l].Item1) / sigma;
+                    if (u <= -8) break;
+                    if (u * u < 64) sum += lines[l].Item2 * Math.Exp(-0.5 * u * u);
+                }
                 y[k] = sum;
             }
             double top = y.Max();
