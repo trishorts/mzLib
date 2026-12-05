@@ -1395,16 +1395,27 @@ namespace MassSpectrometry
         /// cluster (CSD engine v38): a quarter, half of the walk's own limit (0.5).</summary>
         internal const double CompressedChargeMargin = 0.25;
 
+        /// <summary>The charge from which the walk expects the textbook spacing even with the resolving power given (v50).
+        /// Pulled-together peaks read a z cluster as z + 1 and pulled-apart expectation reads a z + 1 cluster as z; the
+        /// spacing cannot tell which, and a family's overlapping forms do not pull together as one averagine envelope does
+        /// (T-sim v1.2 R70000_R3a_family_high: with v39's compression its z 53 clusters walked at z 52, and their forms,
+        /// certain at the walk charge (v34), made 13 of 25 distinct masses at 70k; 84.6 -> 48.0% precision). Below it a
+        /// species holds few charge states and needs its clusters' charges (v39's recall gains at 7.5k R1 and 17.5k R2,
+        /// a z 11 envelope kept at z 11); above it v38's margin leaves a compressed cluster's charge to the ladder, which
+        /// holds many charge states to tell z from z + 1 (v39 changed neither precision nor recall at 35k).</summary>
+        internal const int CompressionMaxCharge = 20;
+
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<(double R, int Z, int MzBucket), double> Compression = new();
 
         /// <summary>The walk's spacing factor at a peak's m/z and a charge: <see cref="ApparentSpacingFactor"/> for the
-        /// mass that charge implies, under the instrument width there. 1 without a resolving power; 1 where the spacing is
+        /// mass that charge implies, under the instrument width there. 1 without a resolving power, and from
+        /// <see cref="CompressionMaxCharge"/> up (v50); 1 where the spacing is
         /// over 2.5 line widths (the maxima sit at the isotopes) or under 0.4 (the isotopes merge, and the walk finds no
         /// cluster); 1 where the envelope shows no separate maxima. Cached for every search, per resolving power, charge
         /// and whole m/z.</summary>
         private double CompressionAt(double mz, int z)
         {
-            if (_options.ResolvingPowerAt200 is not double r) return 1;
+            if (_options.ResolvingPowerAt200 is not double r || z >= CompressionMaxCharge) return 1;
             double fwhm = Math.Pow(mz, 1.5) / (r * Math.Sqrt(200)), ratio = 1.00335483507 / z / fwhm;
             if (ratio >= 2.5 || ratio < 0.4) return 1;
             return Compression.GetOrAdd((r, z, (int)Math.Round(mz)), key =>

@@ -582,6 +582,24 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void AtHighChargeTheWalkExpectsTheTextbookSpacingSoAFamilyIsNotReadAChargeLow()
+        {
+            // T-sim v1.2 R70000_R3a_family_high, scan 12: v47 reported 39,110-39,219 Da at z 52-61, the family's clusters
+            // walked a charge low. At 70k and z 50-60 isotopes stand about an instrument width apart; with the resolving
+            // power given (v39) the walk expects pulled-together spacing, and a family's overlapping forms do not pull
+            // together as one averagine envelope does, so a z cluster walked as z - 1, and its forms, certain at the walk
+            // charge (v34), made the series. Over the scenario 13 of 25 distinct masses were these (precision 84.6 ->
+            // 48.0%). From z 20 the walk expects the textbook spacing (v50), and the ladder tells the charge.
+            var (mz, y) = TSimScan("TSim_v1_2_R70000_R3a_family_high_scan12.tsv");
+
+            var masses = new ChargeLadderSearch(V0 with { ResolvingPowerAt200 = 70_000 }).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => x > 39_050 && x < 39_300), Is.False, "the family a charge low: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 39_846.68) < 3), Is.True, "the base: " + all);
+        }
+
+        [Test]
         public void AClusterGoesOnPastOneMissingIsotopeSoItsTailIsNotLeftForAShadowLadder()
         {
             // T-sim v1.2 R140000_R3a_single_high, scan 30: single_5 (37,836.6 Da) at z 55 shows isotopes 16-39 and 41-42.
