@@ -582,6 +582,22 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void AClusterGoesOnPastOneMissingIsotopeSoItsTailIsNotLeftForAShadowLadder()
+        {
+            // T-sim v1.2 R140000_R3a_single_high, scan 30: single_5 (37,836.6 Da) at z 55 shows isotopes 16-39 and 41-42.
+            // The cluster walk stopped at the missing isotope 40, and subtraction took the comb only to 3 sigma, so its
+            // far isotopes stayed in the residual at every high charge; a ladder 16.8 Da heavy read them (37,853.43 Da over
+            // z 55-75, score 4.9e6 against 8.4e9). Such tail ladders were 5 of 55 reports in the scenario (precision 72%).
+            var (mz, y) = TSimScan("TSim_v1_2_R140000_R3a_single_high_scan30.tsv");
+
+            var masses = new ChargeLadderSearch(V0 with { ResolvingPowerAt200 = 140_000 }).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 37_836.6) < 3), Is.True, "single_5: " + all);
+            Assert.That(masses.Any(x => x > 37_845 && x < 37_870), Is.False, "a ladder on single_5's tail: " + all);
+        }
+
+        [Test]
         public void TwoReportsOnOneIsotopeLatticeAreOneSpecies()
         {
             // T-sim v1.3 holdout R140000_R1_family_high, scan 19 (opened at G2): the oxidised form (2,705.32 Da average,

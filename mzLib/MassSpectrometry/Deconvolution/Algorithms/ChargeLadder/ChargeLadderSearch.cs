@@ -1621,6 +1621,35 @@ namespace MassSpectrometry
                 }
                 else
                 {
+                    // v49: the walk stops at the first missing isotope; a species' far isotopes go on past one, and left
+                    // behind they read as a ladder 13-23 Da off it at its high charges (T-sim v1.2 R140000_R3a_single_high scan
+                    // 30: 37,853.4 Da over z 55-75 beside 37,836.6, from isotopes 41-42 past a missing 40). The cluster goes on
+                    // along its own lattice past single missing isotopes, within its species' envelope (6σ of averagine),
+                    // taking only a tail: peaks under TailFraction of its tallest member. A strong peak past a gap is another
+                    // species', and a walk on another charge's lattice reaches other forms there (T-sim v1.2
+                    // R70000_R3a_family_high scan 13, its z 53 clusters walked at z 52); the extension stops at it.
+                    double walkD = spacing / bestZ * CompressionAt(mz[i], bestZ), walkTol = Math.Min(configuredTol, walkD / 3);
+                    double clusterMz = best.Sum(j => intensity[j] * mz[j]) / w, tallestMember = best.Max(j => intensity[j]);
+                    double envelope = 2 * OwnEnvelopeHalfWidth(bestZ * (clusterMz - Constants.ProtonMass)) / bestZ;
+                    foreach (int dir in new[] { 1, -1 })
+                    {
+                        double edge = dir > 0 ? best.Max(j => mz[j]) : best.Min(j => mz[j]);
+                        int missing = 0;
+                        for (int k = 1; missing < 2; k++)
+                        {
+                            double target = edge + dir * k * walkD;
+                            if (Math.Abs(target - clusterMz) > envelope) break;
+                            int pick = -1;
+                            for (int j = LowerBound(mz, target - walkTol); j < n && mz[j] <= target + walkTol; j++)
+                                if (!assigned[j] && intensity[j] > 0 && (pick < 0 || intensity[j] > intensity[pick])) pick = j;
+                            if (pick < 0) { missing++; continue; }
+                            if (intensity[pick] > TailFraction * tallestMember) break;
+                            missing = 0;
+                            assigned[pick] = true;
+                            best.Add(pick);
+                        }
+                    }
+                    w = best.Sum(j => intensity[j]);
                     features.Add((best.Sum(j => intensity[j] * mz[j]) / w, w, featureZ));
                     clusters?.Add((bestZ, featureZ > 0, best.ToArray()));
                 }
@@ -1637,6 +1666,11 @@ namespace MassSpectrometry
         /// sides is where two envelopes' tails meet.
         /// </summary>
         internal const double ValleyDepth = 10;
+
+        /// <summary>The share of a cluster's tallest member under which a peak past a missing isotope is its tail (v49): its
+        /// far isotopes past a gap are a few percent of it (T-sim v1.2 140k: under 1%); a family's other forms reached on a
+        /// wrong lattice are 10-50%.</summary>
+        internal const double TailFraction = 0.1;
 
         /// <summary>
         /// The part of a walked cluster that holds its starting peak (step 0), once it is cut where it joins two envelopes
