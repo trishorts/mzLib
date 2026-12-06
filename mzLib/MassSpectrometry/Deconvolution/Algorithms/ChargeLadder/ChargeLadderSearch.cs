@@ -867,9 +867,13 @@ namespace MassSpectrometry
                 if (matchedCharges.Contains(z)) continue;
                 double target = h.AverageMass / z + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
                 bool abstains = false;
+                var held = new List<string>(); // what the window holds: each feature's height and charge label
                 for (int i = LowerBound(fmz, target - tol); i < fmz.Length && fmz[i] <= target + tol; i++)
-                    if (claimed[i]) { abstains = true; break; }
-                unmatched.Add($"z{z} {(abstains ? "abstains" : "empty")}");
+                {
+                    if (claimed[i]) abstains = true;
+                    held.Add($"{fy[i].ToString("G2", inv)}{(Label(fz[i]) > 0 ? $"@z{Label(fz[i])}" : "")}{(IsForm(fz[i]) ? "f" : "")}{(claimed[i] ? "c" : "")}");
+                }
+                unmatched.Add($"z{z} {(abstains ? "abstains" : "empty")} [{string.Join(" ", held)}]");
             }
             if (unmatched.Count > 0) sb.AppendLine("  unmatched: " + string.Join(", ", unmatched));
             return prefix + sb.ToString();
