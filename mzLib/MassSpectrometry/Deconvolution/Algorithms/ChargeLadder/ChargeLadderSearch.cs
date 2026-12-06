@@ -1322,27 +1322,67 @@ namespace MassSpectrometry
             // v54: each window's neighbours are counted against the thresholds as they are read (reach[r]: neighbours at
             // least as intense as r thresholds), not copied and sorted; a dense scan has ~560 per window, and sorting them
             // was two-fifths of its time. The counts, and the sums over windows in window order, are those of v7-v53.
-            // Neighbours weaker than every threshold (most of them in a dense scan) reach none and are passed over.
+            // How many thresholds a neighbour reaches is looked up by its rank among the spectrum's intensities, ranked once
+            // per spectrum (a dense yeast scan: ~35,000 calls, each over ~65 windows and ~16,500 neighbours).
+            // A spectrum intensity v reaches threshold t (v >= t) exactly when more intensities are at most v than are below
+            // t: atMost[i] > below[j]. A neighbour of rank u = atMost[i] reaches none when u <= below[0], all when
+            // u > below[levels - 1], else reachOf[u - below[0] - 1].
+            var ranks = RanksOf(intensity);
+            Span<int> below = levels < 512 ? stackalloc int[levels] : new int[levels];
+            for (int j = 0; j < levels; j++) below[j] = LowerBound(ranks.Ascending, thresholds[j]);
+            int first = below[0], last = below[levels - 1];
+            int[] reachOf = ArrayPool<int>.Shared.Rent(Math.Max(1, last - first));
             Span<int> reach = levels < 512 ? stackalloc int[levels + 1] : new int[levels + 1];
             Span<double> p = levels < 512 ? stackalloc double[levels] : new double[levels];
-            p.Clear();
-            double weakest = thresholds[0];
-            for (int w = 0; w < n; w++)
+            try
             {
-                double z = windows[w] + offset;
-                double target = mass / z + Constants.ProtonMass;
-                double own = Math.Min(halfWindow * 0.9, ownMass / z + _options.RelativeTolerance * target);
-                reach.Clear();
-                for (int i = LowerBound(mz, target - halfWindow); i < mz.Length && mz[i] < target + halfWindow; i++)
-                    if (intensity[i] >= weakest && Math.Abs(mz[i] - target) >= own) reach[UpperBound(thresholds, intensity[i])]++;
-                double width = 2 * _options.RelativeTolerance * target, span = 2 * (halfWindow - own);
-                // neighbours at least as intense as threshold j: those reaching more than j thresholds
-                int atLeast = 0;
-                for (int j = levels - 1; j >= 0; j--)
+                for (int j = 0, u = first + 1; u <= last; u++)
                 {
-                    atLeast += reach[j + 1];
-                    p[j] += 1 - Math.Exp(-(atLeast + 1) / span * width);
+                    while (j < levels && below[j] < u) j++;
+                    reachOf[u - first - 1] = j;
                 }
+                p.Clear();
+                int[] atMost = ranks.AtMost;
+                for (int w = 0; w < n; w++)
+                {
+                    double z = windows[w] + offset;
+                    double target = mass / z + Constants.ProtonMass;
+                    double own = Math.Min(halfWindow * 0.9, ownMass / z + _options.RelativeTolerance * target);
+                    reach.Clear();
+                    // The neighbours lie within ± halfWindow and outside the series' own envelope (|m/z − target| >= own):
+                    // two runs of the sorted m/z, bounded by the comparisons v7-v53 made peak by peak.
+                    int from = LowerBound(mz, target - halfWindow), to = LowerBound(mz, target + halfWindow);
+                    int ownFrom = from;
+                    for (int count = to - from; count > 0;)
+                    {
+                        int half = count >> 1;
+                        if (mz[ownFrom + half] - target > -own) count = half;
+                        else { ownFrom += half + 1; count -= half + 1; }
+                    }
+                    int ownTo = ownFrom;
+                    for (int count = to - ownFrom; count > 0;)
+                    {
+                        int half = count >> 1;
+                        if (mz[ownTo + half] - target >= own) count = half;
+                        else { ownTo += half + 1; count -= half + 1; }
+                    }
+                    for (int i = from; i < ownFrom; i++)
+                        if (atMost[i] > first) reach[atMost[i] > last ? levels : reachOf[atMost[i] - first - 1]]++;
+                    for (int i = ownTo; i < to; i++)
+                        if (atMost[i] > first) reach[atMost[i] > last ? levels : reachOf[atMost[i] - first - 1]]++;
+                    double width = 2 * _options.RelativeTolerance * target, span = 2 * (halfWindow - own);
+                    // neighbours at least as intense as threshold j: those reaching more than j thresholds
+                    int atLeast = 0;
+                    for (int j = levels - 1; j >= 0; j--)
+                    {
+                        atLeast += reach[j + 1];
+                        p[j] += 1 - Math.Exp(-(atLeast + 1) / span * width);
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<int>.Shared.Return(reachOf);
             }
 
             double best = 0;
@@ -2271,6 +2311,34 @@ namespace MassSpectrometry
             int lo = 0, hi = values.Length;
             while (lo < hi) { int mid = (lo + hi) >> 1; if (values[mid] < target) lo = mid + 1; else hi = mid; }
             return lo;
+        }
+
+        /// <summary>A spectrum's intensities ranked (v54): ascending (NaN left out), and each peak's count of intensities at
+        /// most its own (0 for NaN).</summary>
+        private sealed class IntensityRanks
+        {
+            public readonly double[] Source, Ascending;
+            public readonly int[] AtMost;
+
+            public IntensityRanks(double[] intensity)
+            {
+                Source = intensity;
+                Ascending = intensity.Where(v => !double.IsNaN(v)).ToArray();
+                Array.Sort(Ascending);
+                AtMost = new int[intensity.Length];
+                for (int i = 0; i < intensity.Length; i++) AtMost[i] = UpperBound(Ascending, intensity[i]);
+            }
+        }
+
+        /// <summary>The last spectrum ranked on this thread: a search reads one unsubtracted spectrum throughout, and never
+        /// changes it (the refinement cache rests on the same), so it is ranked once per search.</summary>
+        [ThreadStatic] private static IntensityRanks? _lastRanks;
+
+        private static IntensityRanks RanksOf(double[] intensity)
+        {
+            var ranks = _lastRanks;
+            if (ranks == null || !ReferenceEquals(ranks.Source, intensity)) _lastRanks = ranks = new IntensityRanks(intensity);
+            return ranks;
         }
 
         /// <summary>The number of ascending values at most <paramref name="target"/> (the first index above it).</summary>
