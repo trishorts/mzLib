@@ -143,7 +143,7 @@ namespace MassSpectrometry
             // when one of those peaks changed; the selection is identical to refining every candidate every round.
             var spent = new List<LadderHypothesis>(); // v51: winners set aside as an accepted double's leftover
             var cached = new List<LadderHypothesis?>(new LadderHypothesis?[candidates.Count]);
-            var touched = new List<HashSet<int>?>(new HashSet<int>?[candidates.Count]);
+            var touched = new List<PeakSet?>(new PeakSet?[candidates.Count]); // v54: bits, reused when a refinement is redone
             var dirty = Enumerable.Repeat(true, candidates.Count).ToList();
             // The null probability, most of a refinement's cost in a dense scan, is read only where the selection needs it:
             // contenders in score order until one passes, and the contenders the half rule weighs (v48). A cached
@@ -157,7 +157,7 @@ namespace MassSpectrometry
                 {
                     if (dirty[c])
                     {
-                        touched[c] = new HashSet<int>();
+                        (touched[c] ??= new PeakSet(mz.Length)).Clear();
                         cached[c] = Refine(candidates[c].Mass, mz, residual, intensity, fz, claimed, touched[c], candidates[c].Decoy, deferNull: true);
                         dirty[c] = false;
                     }
@@ -742,10 +742,10 @@ namespace MassSpectrometry
         /// twentieth of its original intensity is spent. Every peak it touches is marked claimed (v8). Returns the peaks that
         /// changed, claimed ones included.
         /// </summary>
-        private HashSet<int> Subtract(LadderHypothesis h, double[] mz, double[] intensity, double[] residual, int[] featureCharge, bool[] claimed)
+        private PeakSet Subtract(LadderHypothesis h, double[] mz, double[] intensity, double[] residual, int[] featureCharge, bool[] claimed)
         {
             var fit = Fit(h, residual);
-            var changed = new HashSet<int>();
+            var changed = new PeakSet(mz.Length);
             double ownMass = OwnEnvelopeHalfWidth(h.AverageMass), offset = Offset(h.IsDecoy);
             // v40: a series read apart from a second species takes only its own peaks, within half the gap between them, so
             // the other keeps its charge states (T-sim v1.2 R35000_R3b_family_high scan 17: the base took its oxidised
@@ -919,13 +919,17 @@ namespace MassSpectrometry
             // v14: the neighbourhood is the seven nearest matched charge states (three on each side, shifted inward at the
             // series' edges), not z ± 3, which at an edge held four points and let two contaminants keep each other.
             const int Neighbourhood = 7;
-            var clean = points.Where((p, i) =>
+            var clean = new List<(double Z, double Y)>(points.Count);
+            Span<double> near = stackalloc double[Neighbourhood]; // v54: sorted in place, not a list per charge state
+            for (int i = 0; i < points.Count; i++)
             {
                 int from = Math.Max(0, Math.Min(i - Neighbourhood / 2, points.Count - Neighbourhood));
-                var near = points.Skip(from).Take(Neighbourhood).Select(q => q.Y).OrderBy(v => v).ToList();
-                double median = near.Count % 2 == 1 ? near[near.Count / 2] : 0.5 * (near[near.Count / 2 - 1] + near[near.Count / 2]);
-                return p.Y <= 2 * median;
-            }).ToList();
+                int count = Math.Min(Neighbourhood, points.Count - from);
+                for (int q = 0; q < count; q++) near[q] = points[from + q].Y;
+                near[..count].Sort();
+                double median = count % 2 == 1 ? near[count / 2] : 0.5 * (near[count / 2 - 1] + near[count / 2]);
+                if (points[i].Y <= 2 * median) clean.Add(points[i]);
+            }
             if (clean.Count >= 3) points = clean;
             // v10: a co-eluting species adds to a charge state, never subtracts, so contamination sits above the curve. Refit
             // without the charge states more than twice above it until the set no longer changes (at most five passes);
@@ -1081,7 +1085,7 @@ namespace MassSpectrometry
         /// <param name="deferNull">Leave the null probability NaN, to be read by <see cref="WithNull"/> when the selection
         /// needs it (two charge-certain clusters still give −∞ at once); a split series is read in full.</param>
         private LadderHypothesis? Refine(double mass, double[] mz, double[] intensity, double[] spectrum, int[] featureCharge,
-            bool[]? claimed, HashSet<int>? touched, bool decoy, double? windowTolerance = null, bool deferNull = false)
+            bool[]? claimed, PeakSet? touched, bool decoy, double? windowTolerance = null, bool deferNull = false)
         {
             double offset = Offset(decoy);
             double rel = windowTolerance ?? _options.RelativeTolerance;
@@ -1166,7 +1170,7 @@ namespace MassSpectrometry
         /// </summary>
         /// <param name="touched">Collects the window's peaks, so a cached refinement is redone when any of them changes.</param>
         private double WindowSum(double mass, int label, double offset, double[] mz, double[] intensity, int[] featureCharge,
-            bool[]? claimed, int matched, HashSet<int>? touched, double relativeTolerance)
+            bool[]? claimed, int matched, PeakSet? touched, double relativeTolerance)
         {
             double target = mass / (label + offset) + Constants.ProtonMass, tol = target * relativeTolerance;
             if (IsForm(featureCharge[matched])) return intensity[matched]; // v34: a matched form is read alone
@@ -1417,11 +1421,12 @@ namespace MassSpectrometry
         /// </summary>
         /// <param name="offset">0 for targets; for decoys label z stands for charge z + offset.</param>
         private List<(int Charge, int PeakIndex)> Match(double mass, double[] mz, double[] intensity, int[] featureCharge, bool[]? claimed,
-            HashSet<int>? touched, double offset, double? relativeTolerance = null)
+            PeakSet? touched, double offset, double? relativeTolerance = null)
         {
             var all = new List<(int Charge, int PeakIndex)>();
-            var abstaining = new HashSet<int>();
             int zMax = MaxChargeFor(mass);
+            Span<bool> abstaining = zMax < 1024 ? stackalloc bool[zMax + 1] : new bool[zMax + 1]; // v54: flags by charge
+            abstaining.Clear();
             for (int z = _options.MinCharge; z <= zMax; z++)
             {
                 double target = mass / (z + offset) + Constants.ProtonMass;
@@ -1441,29 +1446,29 @@ namespace MassSpectrometry
                     if (intensity[i] > 0 && (best < 0 || intensity[i] > intensity[best])) best = i;
                 }
                 if (best >= 0) all.Add((z, best));
-                else if (sawClaimed) abstaining.Add(z);
+                else if (sawClaimed) abstaining[z] = true;
                 // v44: above the charge limit a series goes on only while it holds every charge. A species there has its
                 // own peaks at each one; a double read over its half's peaks finds them only at even charges, and bridging
                 // the odd ones took the half's every charge state (a 111 kDa phantom double of 55.7 kDa).
                 else if (z > _options.MaxCharge) break;
             }
 
-            List<(int, int)> bestRun = new(), run = new();
+            // The run of all[runStart..k]; v54 keeps the best run's bounds, not a copy of it at every improvement.
+            int runStart = 0, bestStart = 0, bestEnd = -1;
             double bestSum = 0, sum = 0;
             for (int k = 0; k < all.Count; k++)
             {
                 int missing = 0, bridged = 0;
                 if (k > 0)
                     for (int z = all[k - 1].Charge + 1; z < all[k].Charge; z++)
-                        if (abstaining.Contains(z)) bridged++;
+                        if (abstaining[z]) bridged++;
                         else missing++;
                 bool tooLong = k > 0 && bridged > MaxBridgedCharges(mass, (all[k - 1].Charge + all[k].Charge) / 2);
-                if (missing > 1 || tooLong) { run = new(); sum = 0; }
-                run.Add(all[k]);
+                if (missing > 1 || tooLong) { runStart = k; sum = 0; }
                 sum += intensity[all[k].PeakIndex];
-                if (sum > bestSum) { bestSum = sum; bestRun = new List<(int, int)>(run); }
+                if (sum > bestSum) { bestSum = sum; bestStart = runStart; bestEnd = k; }
             }
-            return bestRun;
+            return all.GetRange(bestStart, bestEnd - bestStart + 1);
         }
 
         /// <summary>
@@ -2311,6 +2316,41 @@ namespace MassSpectrometry
             int lo = 0, hi = values.Length;
             while (lo < hi) { int mid = (lo + hi) >> 1; if (values[mid] < target) lo = mid + 1; else hi = mid; }
             return lo;
+        }
+
+        /// <summary>A set of a spectrum's peak indices as bits (v54): what a refinement's windows looked at, and what a
+        /// subtraction changed; the selection asks only whether two of them overlap. Reused from round to round, where a
+        /// hash set per refinement was most of a dense scan's allocation.</summary>
+        internal sealed class PeakSet
+        {
+            private readonly ulong[] _words;
+            private int _low = int.MaxValue, _high = -1; // the words that may hold bits
+
+            public PeakSet(int peaks) => _words = new ulong[(peaks >> 6) + 1];
+
+            public void Add(int i)
+            {
+                int w = i >> 6;
+                _words[w] |= 1UL << (i & 63);
+                if (w < _low) _low = w;
+                if (w > _high) _high = w;
+            }
+
+            public bool Contains(int i) => (_words[i >> 6] & (1UL << (i & 63))) != 0;
+
+            public void Clear()
+            {
+                if (_high >= _low) Array.Clear(_words, _low, _high - _low + 1);
+                _low = int.MaxValue;
+                _high = -1;
+            }
+
+            public bool Overlaps(PeakSet other)
+            {
+                for (int w = Math.Max(_low, other._low), end = Math.Min(_high, other._high); w <= end; w++)
+                    if ((_words[w] & other._words[w]) != 0) return true;
+                return false;
+            }
         }
 
         /// <summary>A spectrum's intensities ranked (v54): ascending (NaN left out), and each peak's count of intensities at
