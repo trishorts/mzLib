@@ -858,6 +858,20 @@ namespace MassSpectrometry
                 sb.AppendLine($"  z{z} mz={fmz[i].ToString("F4", inv)} obs={obs.ToString("G4", inv)} peak={fy[i].ToString("G4", inv)} own={own[z].ToString("G4", inv)} " +
                               $"fit={f.ToString("G4", inv)}{(Label(fz[i]) > 0 ? $" cluster z{Label(fz[i])}" : "")}{(IsForm(fz[i]) ? " form" : "")}");
             }
+            // the charges inside the range with no match: abstaining (an accepted species claimed a peak in the window, v12)
+            // or empty
+            var matchedCharges = h.Matches.Select(m => m.Charge).ToHashSet();
+            var unmatched = new List<string>();
+            for (int z = h.MinCharge; z <= h.MaxCharge; z++)
+            {
+                if (matchedCharges.Contains(z)) continue;
+                double target = h.AverageMass / z + Constants.ProtonMass, tol = target * _options.RelativeTolerance;
+                bool abstains = false;
+                for (int i = LowerBound(fmz, target - tol); i < fmz.Length && fmz[i] <= target + tol; i++)
+                    if (claimed[i]) { abstains = true; break; }
+                unmatched.Add($"z{z} {(abstains ? "abstains" : "empty")}");
+            }
+            if (unmatched.Count > 0) sb.AppendLine("  unmatched: " + string.Join(", ", unmatched));
             return prefix + sb.ToString();
         }
 
