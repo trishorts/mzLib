@@ -1,7 +1,9 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
 using Chemistry;
 
 namespace MassSpectrometry
@@ -996,49 +998,72 @@ namespace MassSpectrometry
 
         /// <summary>Masses at local maxima of the charge-series vote that enough distinct charges support. On the decoy
         /// lattice a peak votes for (z + ½)·(x − p) at each label z; a cluster votes at the label of its own charge.</summary>
-        private List<double> Candidates(double[] mz, double[] intensity, int[] featureCharge, bool decoy)
+        internal List<double> Candidates(double[] mz, double[] intensity, int[] featureCharge, bool decoy)
         {
             double offset = Offset(decoy);
             double delta = _options.RelativeTolerance;
             double lnMin = Math.Log(_options.MinMass);
             int bins = (int)Math.Ceiling((Math.Log(_options.SearchMaxMass) - lnMin) / delta) + 1;
-            var vote = new double[bins];
-            var massVote = new double[bins]; // intensity × mass, so a candidate sits at the masses that voted, not a bin centre
-            var charges = new HashSet<int>[bins];
-            var clusterCharges = new HashSet<int>[bins];
-
-            for (int i = 0; i < mz.Length; i++)
+            // v54: the charges voting in a bin are bits (words per bin), not a hash set per bin: the same distinct counts
+            // without ~1.4 million insertions, and their allocation, every round of a dense scan. The arrays are pooled.
+            int zTop = MaxChargeFor(_options.SearchMaxMass);
+            foreach (int code in featureCharge) zTop = Math.Max(zTop, Label(code));
+            int words = (zTop >> 6) + 1;
+            double[] vote = ArrayPool<double>.Shared.Rent(bins);
+            double[] massVote = ArrayPool<double>.Shared.Rent(bins); // intensity × mass, so a candidate sits at the masses that voted, not a bin centre
+            ulong[] charges = ArrayPool<ulong>.Shared.Rent(bins * words);
+            ulong[] clusterCharges = ArrayPool<ulong>.Shared.Rent(bins * words);
+            try
             {
-                if (!(intensity[i] > 0)) continue;
-                // A resolved isotope cluster knows its charge and votes only there (v4).
-                int zFrom = Label(featureCharge[i]) > 0 ? Label(featureCharge[i]) : _options.MinCharge;
-                int zTo = Label(featureCharge[i]) > 0 ? Label(featureCharge[i]) : MaxChargeFor(_options.SearchMaxMass);
-                for (int z = zFrom; z <= zTo; z++)
+                Array.Clear(vote, 0, bins);
+                Array.Clear(massVote, 0, bins);
+                Array.Clear(charges, 0, bins * words);
+                Array.Clear(clusterCharges, 0, bins * words);
+                for (int i = 0; i < mz.Length; i++)
                 {
-                    double mass = (z + offset) * (mz[i] - Constants.ProtonMass);
-                    if (mass > _options.SearchMaxMass) break; // the mass grows with z
-                    if (mass < _options.MinMass || z > MaxChargeFor(mass)) continue;
-                    int b = (int)((Math.Log(mass) - lnMin) / delta);
-                    vote[b] += intensity[i];
-                    massVote[b] += intensity[i] * mass;
-                    (charges[b] ??= new HashSet<int>()).Add(z);
-                    if (Label(featureCharge[i]) > 0) (clusterCharges[b] ??= new HashSet<int>()).Add(z);
+                    if (!(intensity[i] > 0)) continue;
+                    // A resolved isotope cluster knows its charge and votes only there (v4).
+                    int label = Label(featureCharge[i]);
+                    int zFrom = label > 0 ? label : _options.MinCharge;
+                    int zTo = label > 0 ? label : MaxChargeFor(_options.SearchMaxMass);
+                    for (int z = zFrom; z <= zTo; z++)
+                    {
+                        double mass = (z + offset) * (mz[i] - Constants.ProtonMass);
+                        if (mass > _options.SearchMaxMass) break; // the mass grows with z
+                        if (mass < _options.MinMass || z > MaxChargeFor(mass)) continue;
+                        int b = (int)((Math.Log(mass) - lnMin) / delta);
+                        vote[b] += intensity[i];
+                        massVote[b] += intensity[i] * mass;
+                        charges[b * words + (z >> 6)] |= 1UL << (z & 63);
+                        if (label > 0) clusterCharges[b * words + (z >> 6)] |= 1UL << (z & 63);
+                    }
                 }
-            }
 
-            // A candidate is a local maximum of the raw vote (ties resolved to the lower bin); its support and mass are
-            // taken over it and its two neighbours, so a series straddling a bin edge still counts as one.
-            var found = new List<double>();
-            for (int b = 1; b < bins - 1; b++)
-            {
-                if (!(vote[b] > 0) || vote[b] < vote[b - 1] || vote[b] <= vote[b + 1]) continue;
-                int distinct = Enumerable.Range(b - 1, 3).Where(k => charges[k] != null).SelectMany(k => charges[k]).Distinct().Count();
-                int certain = Enumerable.Range(b - 1, 3).Where(k => clusterCharges[k] != null).SelectMany(k => clusterCharges[k]).Distinct().Count();
-                if (distinct + certain < _options.MinCharges) continue; // a charge fixed by a resolved cluster counts twice
-                double w = vote[b - 1] + vote[b] + vote[b + 1];
-                found.Add((massVote[b - 1] + massVote[b] + massVote[b + 1]) / w);
+                // A candidate is a local maximum of the raw vote (ties resolved to the lower bin); its support and mass are
+                // taken over it and its two neighbours, so a series straddling a bin edge still counts as one.
+                var found = new List<double>();
+                for (int b = 1; b < bins - 1; b++)
+                {
+                    if (!(vote[b] > 0) || vote[b] < vote[b - 1] || vote[b] <= vote[b + 1]) continue;
+                    int distinct = 0, certain = 0;
+                    for (int k = b * words; k < (b + 1) * words; k++)
+                    {
+                        distinct += BitOperations.PopCount(charges[k - words] | charges[k] | charges[k + words]);
+                        certain += BitOperations.PopCount(clusterCharges[k - words] | clusterCharges[k] | clusterCharges[k + words]);
+                    }
+                    if (distinct + certain < _options.MinCharges) continue; // a charge fixed by a resolved cluster counts twice
+                    double w = vote[b - 1] + vote[b] + vote[b + 1];
+                    found.Add((massVote[b - 1] + massVote[b] + massVote[b + 1]) / w);
+                }
+                return found;
             }
-            return found;
+            finally
+            {
+                ArrayPool<double>.Shared.Return(vote);
+                ArrayPool<double>.Shared.Return(massVote);
+                ArrayPool<ulong>.Shared.Return(charges);
+                ArrayPool<ulong>.Shared.Return(clusterCharges);
+            }
         }
 
         /// <summary>The series a candidate mass explains: the strongest peak near each charge state, and the refined mass.</summary>
@@ -1297,9 +1322,11 @@ namespace MassSpectrometry
             // v54: each window's neighbours are counted against the thresholds as they are read (reach[r]: neighbours at
             // least as intense as r thresholds), not copied and sorted; a dense scan has ~560 per window, and sorting them
             // was two-fifths of its time. The counts, and the sums over windows in window order, are those of v7-v53.
+            // Neighbours weaker than every threshold (most of them in a dense scan) reach none and are passed over.
             Span<int> reach = levels < 512 ? stackalloc int[levels + 1] : new int[levels + 1];
             Span<double> p = levels < 512 ? stackalloc double[levels] : new double[levels];
             p.Clear();
+            double weakest = thresholds[0];
             for (int w = 0; w < n; w++)
             {
                 double z = windows[w] + offset;
@@ -1307,7 +1334,7 @@ namespace MassSpectrometry
                 double own = Math.Min(halfWindow * 0.9, ownMass / z + _options.RelativeTolerance * target);
                 reach.Clear();
                 for (int i = LowerBound(mz, target - halfWindow); i < mz.Length && mz[i] < target + halfWindow; i++)
-                    if (Math.Abs(mz[i] - target) >= own && intensity[i] > 0) reach[UpperBound(thresholds, intensity[i])]++;
+                    if (intensity[i] >= weakest && Math.Abs(mz[i] - target) >= own) reach[UpperBound(thresholds, intensity[i])]++;
                 double width = 2 * _options.RelativeTolerance * target, span = 2 * (halfWindow - own);
                 // neighbours at least as intense as threshold j: those reaching more than j thresholds
                 int atLeast = 0;
@@ -1816,7 +1843,7 @@ namespace MassSpectrometry
         private const int WalkShift = 17;
 
         /// <summary>A feature's charge (0 when unknown), without the form flag.</summary>
-        private static int Label(int code) => code & (FormFlag - 1);
+        internal static int Label(int code) => code & (FormFlag - 1);
 
         /// <summary>
         /// Whether a matched feature fixes its charge state as a resolved cluster does (v4): a charge-certain cluster, or a

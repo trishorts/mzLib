@@ -1602,6 +1602,88 @@ namespace Test.Deconvolution
             }
         }
 
+        [Test]
+        public void TheVoteFindsTheCandidatesItFoundWithASetOfChargesPerBin()
+        {
+            // CSD engine v54 (speed only): the vote records the charges voting in each mass bin as bits, not as a hash set
+            // per bin (about 1.4 million insertions, and most of a dense scan's allocation, every round). The candidates
+            // must be the same to the last bit, on spectra whose resolved clusters carry charges and forms, and on decoys.
+            var rng = new Random(541);
+            var options = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4);
+            var search = new ChargeLadderSearch(options);
+            for (int trial = 0; trial < 40; trial++)
+            {
+                var peaks = new List<(double Mz, double Intensity)>();
+                for (int s = 0; s < rng.Next(1, 8); s++)
+                {
+                    double mass = 3_000 + 60_000 * rng.NextDouble(), muZ = 0.0009 * mass, height = 1e5 + 1e6 * rng.NextDouble();
+                    for (int z = Math.Max(1, (int)(muZ * 0.5)); z <= (int)(muZ * 1.6); z++)
+                    {
+                        double y = height * Math.Exp(-0.5 * Math.Pow((z - muZ) / (0.22 * muZ), 2));
+                        // resolved isotopes at low charge (clusters with a charge), one centroid at high charge
+                        if (z <= 12)
+                            for (int k = -3; k <= 3; k++) peaks.Add(((mass + k * 1.00335483507 + z * Proton) / z, y * Math.Exp(-0.5 * k * k / 2.0)));
+                        else peaks.Add(((mass + z * Proton) / z, y));
+                    }
+                }
+                peaks.AddRange(Enumerable.Range(0, rng.Next(0, 3000)).Select(_ => (400 + 2600 * rng.NextDouble(), 3e4 * rng.NextDouble())));
+                var (rawMz, rawY) = Spectrum(peaks);
+                var (mz, y2, fz) = search.Features(rawMz, rawY);
+                if (trial % 4 == 3) fz = fz.Select(_ => rng.Next(10) == 0 ? rng.Next(1, 151) : 0).ToArray();
+                foreach (bool decoy in new[] { false, true })
+                {
+                    var actual = search.Candidates(mz, y2, fz, decoy);
+                    var expected = HashSetVoteCandidates(search, options, mz, y2, fz, decoy);
+                    Assert.That(actual.Select(BitConverter.DoubleToInt64Bits), Is.EqualTo(expected.Select(BitConverter.DoubleToInt64Bits)),
+                        $"trial {trial}, decoy {decoy}: {actual.Count} candidates against {expected.Count}");
+                }
+            }
+        }
+
+        /// <summary>The vote as engine v4-v53 ran it, a hash set of charges per bin: the reference v54's bits are held to.</summary>
+        private static List<double> HashSetVoteCandidates(ChargeLadderSearch search, ChargeLadderOptions options, double[] mz,
+            double[] intensity, int[] featureCharge, bool decoy)
+        {
+            double offset = decoy ? ChargeLadderSearch.DecoyChargeOffset : 0;
+            double delta = options.RelativeTolerance;
+            double lnMin = Math.Log(options.MinMass);
+            int bins = (int)Math.Ceiling((Math.Log(options.SearchMaxMass) - lnMin) / delta) + 1;
+            var vote = new double[bins];
+            var massVote = new double[bins];
+            var charges = new HashSet<int>[bins];
+            var clusterCharges = new HashSet<int>[bins];
+            for (int i = 0; i < mz.Length; i++)
+            {
+                if (!(intensity[i] > 0)) continue;
+                int label = ChargeLadderSearch.Label(featureCharge[i]);
+                int zFrom = label > 0 ? label : options.MinCharge;
+                int zTo = label > 0 ? label : search.MaxChargeFor(options.SearchMaxMass);
+                for (int z = zFrom; z <= zTo; z++)
+                {
+                    double mass = (z + offset) * (mz[i] - Constants.ProtonMass);
+                    if (mass > options.SearchMaxMass) break;
+                    if (mass < options.MinMass || z > search.MaxChargeFor(mass)) continue;
+                    int b = (int)((Math.Log(mass) - lnMin) / delta);
+                    vote[b] += intensity[i];
+                    massVote[b] += intensity[i] * mass;
+                    (charges[b] ??= new HashSet<int>()).Add(z);
+                    if (label > 0) (clusterCharges[b] ??= new HashSet<int>()).Add(z);
+                }
+            }
+            var found = new List<double>();
+            for (int b = 1; b < bins - 1; b++)
+            {
+                if (!(vote[b] > 0) || vote[b] < vote[b - 1] || vote[b] <= vote[b + 1]) continue;
+                int distinct = Enumerable.Range(b - 1, 3).Where(k => charges[k] != null).SelectMany(k => charges[k]).Distinct().Count();
+                int certain = Enumerable.Range(b - 1, 3).Where(k => clusterCharges[k] != null).SelectMany(k => clusterCharges[k]).Distinct().Count();
+                if (distinct + certain < options.MinCharges) continue;
+                double w = vote[b - 1] + vote[b] + vote[b + 1];
+                found.Add((massVote[b - 1] + massVote[b] + massVote[b + 1]) / w);
+            }
+            return found;
+        }
+
         /// <summary>The null probability as engine v7-v53 computed it, each window's neighbours copied and sorted: the
         /// reference v54's counting is held to.</summary>
         private static double SortedNeighboursLogNullProbability(ChargeLadderOptions options, double mass, int zLo, int zHi,
