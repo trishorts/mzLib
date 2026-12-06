@@ -1569,5 +1569,99 @@ namespace Test.Deconvolution
             Assert.That(Math.Min(targets, decoys), Is.GreaterThanOrEqualTo(30), $"targets {targets}, decoys {decoys}");
             Assert.That((double)decoys / targets, Is.InRange(0.67, 1.5), $"targets {targets}, decoys {decoys}");
         }
+
+        [Test]
+        public void TheNullProbabilityCountsEachWindowsNeighboursAsSortingThemDid()
+        {
+            // CSD engine v54 (speed only): each window's neighbours are counted against the thresholds, not copied and sorted
+            // (two-fifths of a dense yeast scan's time went to the sorting). The probability must be the same to the last
+            // bit: zero intensities, ties between neighbours and thresholds, repeated thresholds, abstaining windows, decoys.
+            var rng = new Random(54);
+            var options = Options();
+            var search = new ChargeLadderSearch(options);
+            for (int trial = 0; trial < 300; trial++)
+            {
+                int count = rng.Next(20, 4000);
+                var mz = Enumerable.Range(0, count).Select(_ => 400 + 1600 * rng.NextDouble()).OrderBy(x => x).ToArray();
+                double[] levels = Enumerable.Range(0, 40).Select(_ => Math.Exp(8 + 6 * rng.NextDouble())).ToArray();
+                var y = mz.Select(_ => rng.Next(8) == 0 ? 0 : rng.Next(3) == 0 ? levels[rng.Next(levels.Length)] : Math.Exp(8 + 6 * rng.NextDouble())).ToArray();
+                double mass = 3_000 + 70_000 * rng.NextDouble();
+                int zLo = rng.Next(1, 40), zHi = zLo + rng.Next(0, 60);
+                var abstaining = Enumerable.Range(zLo, zHi - zLo + 1).Where(_ => rng.Next(5) == 0).ToHashSet();
+                int open = zHi - zLo + 1 - abstaining.Count;
+                if (open == 0) continue;
+                var matched = Enumerable.Range(0, rng.Next(1, open + 1))
+                    .Select(_ => rng.Next(6) == 0 ? 0 : rng.Next(2) == 0 ? levels[rng.Next(levels.Length)] : y[rng.Next(y.Length)]).ToList();
+                double offset = rng.Next(3) == 0 ? ChargeLadderSearch.DecoyChargeOffset : 0;
+
+                double actual = search.LogNullProbability(mass, zLo, zHi, abstaining, matched, mz, y, offset);
+                double expected = SortedNeighboursLogNullProbability(options, mass, zLo, zHi, abstaining, matched, mz, y, offset);
+
+                Assert.That(BitConverter.DoubleToInt64Bits(actual), Is.EqualTo(BitConverter.DoubleToInt64Bits(expected)),
+                    $"trial {trial}: {actual:R} against {expected:R}");
+            }
+        }
+
+        /// <summary>The null probability as engine v7-v53 computed it, each window's neighbours copied and sorted: the
+        /// reference v54's counting is held to.</summary>
+        private static double SortedNeighboursLogNullProbability(ChargeLadderOptions options, double mass, int zLo, int zHi,
+            IReadOnlySet<int> abstaining, IReadOnlyList<double> matchedIntensities, double[] mz, double[] intensity, double offset)
+        {
+            static int LowerBound(double[] values, double target)
+            {
+                int lo = 0, hi = values.Length;
+                while (lo < hi) { int mid = (lo + hi) >> 1; if (values[mid] < target) lo = mid + 1; else hi = mid; }
+                return lo;
+            }
+            static double UpperTailLn(double p, int n, int k)
+            {
+                double max = double.NegativeInfinity;
+                var terms = new double[n - k + 1];
+                for (int j = k; j <= n; j++) { terms[j - k] = MathNet.Numerics.Distributions.Binomial.PMFLn(p, n, j); max = Math.Max(max, terms[j - k]); }
+                double sum = terms.Sum(t => Math.Exp(t - max));
+                return max + Math.Log(sum);
+            }
+            var windows = Enumerable.Range(zLo, zHi - zLo + 1).Where(z => !abstaining.Contains(z)).ToList();
+            int n = windows.Count;
+            double halfWindow = options.LocalDensityHalfWindow;
+            double ownMass = ChargeLadderSearch.OwnEnvelopeHalfWidth(mass);
+            var neighbours = new List<double[]>(n);
+            var widths = new double[n];
+            var spans = new double[n];
+            for (int w = 0; w < n; w++)
+            {
+                double z = windows[w] + offset;
+                double target = mass / z + Constants.ProtonMass;
+                double own = Math.Min(halfWindow * 0.9, ownMass / z + options.RelativeTolerance * target);
+                int from = LowerBound(mz, target - halfWindow), count = 0;
+                for (int i = from; i < mz.Length && mz[i] < target + halfWindow; i++)
+                    if (Math.Abs(mz[i] - target) >= own && intensity[i] > 0) count++;
+                var near = new double[count];
+                count = 0;
+                for (int i = from; i < mz.Length && mz[i] < target + halfWindow; i++)
+                    if (Math.Abs(mz[i] - target) >= own && intensity[i] > 0) near[count++] = intensity[i];
+                Array.Sort(near);
+                neighbours.Add(near);
+                widths[w] = 2 * options.RelativeTolerance * target;
+                spans[w] = 2 * (halfWindow - own);
+            }
+            var thresholds = matchedIntensities.Where(v => v > 0).Distinct().OrderBy(v => v).ToList();
+            if (thresholds.Count == 0) return 0;
+            double best = 0;
+            foreach (double t in thresholds)
+            {
+                int k = matchedIntensities.Count(v => v >= t);
+                double p = 0;
+                for (int w = 0; w < n; w++)
+                {
+                    var near = neighbours[w];
+                    int atLeast = near.Length - LowerBound(near, t);
+                    p += 1 - Math.Exp(-(atLeast + 1) / spans[w] * widths[w]);
+                }
+                p = Math.Clamp(p / n, 1e-12, 1 - 1e-12);
+                best = Math.Min(best, UpperTailLn(p, n, k));
+            }
+            return Math.Min(0, best + Math.Log(thresholds.Count));
+        }
     }
 }

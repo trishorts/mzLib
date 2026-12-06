@@ -1282,64 +1282,60 @@ namespace MassSpectrometry
         /// neighbour of that intensity counts, as in v3; a series far above its neighbours is no longer taken for chance
         /// because weak peaks crowd it (CSD engine v7).
         /// </summary>
-        private double LogNullProbability(double mass, int zLo, int zHi, IReadOnlySet<int> abstaining, IReadOnlyList<double> matchedIntensities,
+        internal double LogNullProbability(double mass, int zLo, int zHi, IReadOnlySet<int> abstaining, IReadOnlyList<double> matchedIntensities,
             double[] mz, double[] intensity, double offset)
         {
+            var thresholds = matchedIntensities.Where(v => v > 0).Distinct().OrderBy(v => v).ToArray();
+            if (thresholds.Length == 0) return 0;
             // v12: windows an accepted species explains abstain; the binomial runs over the rest.
             var windows = Enumerable.Range(zLo, zHi - zLo + 1).Where(z => !abstaining.Contains(z)).ToList();
-            int n = windows.Count;
+            int n = windows.Count, levels = thresholds.Length;
             double halfWindow = _options.LocalDensityHalfWindow;
             // v3: the series' own isotope envelope (±3σ of the averagine mass spread, σ ≈ 0.0232·√M Da, at that charge) is
             // not crowding; only the rest of the neighbourhood is counted.
             double ownMass = OwnEnvelopeHalfWidth(mass);
-            var neighbours = new List<double[]>(n); // per window: neighbour intensities, ascending
-            var widths = new double[n];
-            var spans = new double[n];
+            // v54: each window's neighbours are counted against the thresholds as they are read (reach[r]: neighbours at
+            // least as intense as r thresholds), not copied and sorted; a dense scan has ~560 per window, and sorting them
+            // was two-fifths of its time. The counts, and the sums over windows in window order, are those of v7-v53.
+            Span<int> reach = levels < 512 ? stackalloc int[levels + 1] : new int[levels + 1];
+            Span<double> p = levels < 512 ? stackalloc double[levels] : new double[levels];
+            p.Clear();
             for (int w = 0; w < n; w++)
             {
                 double z = windows[w] + offset;
                 double target = mass / z + Constants.ProtonMass;
                 double own = Math.Min(halfWindow * 0.9, ownMass / z + _options.RelativeTolerance * target);
-                // counted first, then filled and sorted in place: no list growth or copy (a dense scan has ~560 per window)
-                int from = LowerBound(mz, target - halfWindow), count = 0;
-                for (int i = from; i < mz.Length && mz[i] < target + halfWindow; i++)
-                    if (Math.Abs(mz[i] - target) >= own && intensity[i] > 0) count++;
-                var near = new double[count];
-                count = 0;
-                for (int i = from; i < mz.Length && mz[i] < target + halfWindow; i++)
-                    if (Math.Abs(mz[i] - target) >= own && intensity[i] > 0) near[count++] = intensity[i];
-                Array.Sort(near);
-                neighbours.Add(near);
-                widths[w] = 2 * _options.RelativeTolerance * target;
-                spans[w] = 2 * (halfWindow - own);
+                reach.Clear();
+                for (int i = LowerBound(mz, target - halfWindow); i < mz.Length && mz[i] < target + halfWindow; i++)
+                    if (Math.Abs(mz[i] - target) >= own && intensity[i] > 0) reach[UpperBound(thresholds, intensity[i])]++;
+                double width = 2 * _options.RelativeTolerance * target, span = 2 * (halfWindow - own);
+                // neighbours at least as intense as threshold j: those reaching more than j thresholds
+                int atLeast = 0;
+                for (int j = levels - 1; j >= 0; j--)
+                {
+                    atLeast += reach[j + 1];
+                    p[j] += 1 - Math.Exp(-(atLeast + 1) / span * width);
+                }
             }
 
-            var thresholds = matchedIntensities.Where(v => v > 0).Distinct().OrderBy(v => v).ToList();
-            if (thresholds.Count == 0) return 0;
             double best = 0;
-            foreach (double t in thresholds)
+            for (int j = 0; j < levels; j++)
             {
+                double t = thresholds[j];
                 int k = matchedIntensities.Count(v => v >= t);
-                double p = 0;
-                for (int w = 0; w < n; w++)
-                {
-                    var near = neighbours[w];
-                    int atLeast = near.Length - LowerBound(near, t);
-                    p += 1 - Math.Exp(-(atLeast + 1) / spans[w] * widths[w]);
-                }
-                p = Math.Clamp(p / n, 1e-12, 1 - 1e-12);
-                best = Math.Min(best, UpperTailLn(p, n, k));
+                best = Math.Min(best, UpperTailLn(Math.Clamp(p[j] / n, 1e-12, 1 - 1e-12), n, k));
             }
-            return Math.Min(0, best + Math.Log(thresholds.Count));
+            return Math.Min(0, best + Math.Log(levels));
         }
 
         /// <summary>ln P(X ≥ k) for X ~ Binomial(n, p), by log-sum-exp so tiny probabilities keep their precision.</summary>
         private static double UpperTailLn(double p, int n, int k)
         {
             double max = double.NegativeInfinity;
-            var terms = new double[n - k + 1];
+            Span<double> terms = n - k + 1 <= 512 ? stackalloc double[n - k + 1] : new double[n - k + 1];
             for (int j = k; j <= n; j++) { terms[j - k] = MathNet.Numerics.Distributions.Binomial.PMFLn(p, n, j); max = Math.Max(max, terms[j - k]); }
-            double sum = terms.Sum(t => Math.Exp(t - max));
+            double sum = 0;
+            foreach (double t in terms) sum += Math.Exp(t - max);
             return max + Math.Log(sum);
         }
 
@@ -2247,6 +2243,14 @@ namespace MassSpectrometry
         {
             int lo = 0, hi = values.Length;
             while (lo < hi) { int mid = (lo + hi) >> 1; if (values[mid] < target) lo = mid + 1; else hi = mid; }
+            return lo;
+        }
+
+        /// <summary>The number of ascending values at most <paramref name="target"/> (the first index above it).</summary>
+        private static int UpperBound(double[] values, double target)
+        {
+            int lo = 0, hi = values.Length;
+            while (lo < hi) { int mid = (lo + hi) >> 1; if (values[mid] <= target) lo = mid + 1; else hi = mid; }
             return lo;
         }
     }
