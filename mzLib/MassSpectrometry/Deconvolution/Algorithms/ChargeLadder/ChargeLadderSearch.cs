@@ -1535,6 +1535,24 @@ namespace MassSpectrometry
         /// <summary>The features this search builds from a spectrum (diagnostics): m/z, intensity and charge (0 when unknown).</summary>
         internal (double[] Mz, double[] Intensity, int[] Charge) Features(double[] mz, double[] intensity) => BuildFeatures(mz, intensity);
 
+        [ThreadStatic] private static List<string>? _walkTrace;
+        [ThreadStatic] private static (double Lo, double Hi) _walkTraceRange;
+
+        /// <summary>
+        /// Diagnostics: the feature-building pass over a spectrum, traced for every walk started at a peak inside
+        /// [<paramref name="lo"/>, <paramref name="hi"/>] m/z: whether the peak was already in a cluster when its turn came,
+        /// each charge whose walk gathered enough peaks (members, fitted charge, and the check that set it aside), and for
+        /// the walk chosen the checks that follow (v6 peaks between isotopes, a finer lattice, v43 chance) and what was made.
+        /// Results-neutral: the pass is the one <see cref="Find"/> makes.
+        /// </summary>
+        internal List<string> ExplainWalks(double[] mz, double[] intensity, double lo, double hi)
+        {
+            _walkTrace = new List<string>();
+            _walkTraceRange = (lo, hi);
+            try { BuildFeatures(mz, intensity); return _walkTrace; }
+            finally { _walkTrace = null; }
+        }
+
         /// <summary>The isotope clusters this search makes of a spectrum (diagnostics: their charges against the truth).</summary>
         internal List<(int Z, bool ChargeKept, int[] Members)> Clusters(double[] mz, double[] intensity)
         {
@@ -1677,8 +1695,14 @@ namespace MassSpectrometry
             var features = new List<(double Mz, double Y, int Z)>();
             foreach (int i in Enumerable.Range(0, n).OrderByDescending(k => intensity[k]))
             {
-                if (assigned[i] || !(intensity[i] > 0)) continue;
+                var trace = _walkTrace != null && mz[i] >= _walkTraceRange.Lo && mz[i] <= _walkTraceRange.Hi ? _walkTrace : null;
+                if (assigned[i] || !(intensity[i] > 0))
+                {
+                    if (trace != null && intensity[i] > 0) trace.Add($"peak {mz[i].ToString("F4", System.Globalization.CultureInfo.InvariantCulture)} ({intensity[i].ToString("G3", System.Globalization.CultureInfo.InvariantCulture)}): already in a cluster");
+                    continue;
+                }
                 double configuredTol = _options.IsotopeTolerancePpm * 1e-6 * mz[i];
+                trace?.Add($"peak {mz[i].ToString("F4", System.Globalization.CultureInfo.InvariantCulture)} ({intensity[i].ToString("G3", System.Globalization.CultureInfo.InvariantCulture)}): walks");
                 List<int>? best = null, bestSteps = null;
                 int bestZ = 0;
                 double bestDeviation = double.PositiveInfinity, bestFitted = double.NaN;
@@ -1703,6 +1727,7 @@ namespace MassSpectrometry
                             steps.Add(dir * k);
                         }
                     if (members.Count < _options.MinClusterIsotopes) continue;
+                    string Walked() => $"  z{z}: {members.Count} peaks";
                     // v9: the members' own spacing (least-squares slope of m/z on isotope step) fixes the charge. A walk at
                     // z ± 1 drifts by only d/z per step, so at high charge it collects the same isotopes; it is kept only if
                     // its charge is within half a unit of the fitted one, and among equal counts the nearer charge wins.
@@ -1716,24 +1741,25 @@ namespace MassSpectrometry
                     double sxx = steps.Select((k, q) => intensity[members[q]] * (k - kMean) * (k - kMean)).Sum();
                     double sxy = steps.Select((k, q) => intensity[members[q]] * (k - kMean) * (mz[members[q]] - mMean)).Sum();
                     double fitted = spacing / (sxy / sxx) * compression, deviation = Math.Abs(fitted - z);
-                    if (!(deviation <= 0.5)) continue;
-                    if (best != null && (members.Count < best.Count || (members.Count == best.Count && deviation >= bestDeviation))) continue;
+                    if (!(deviation <= 0.5)) { trace?.Add(Walked() + $", fits z {fitted.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)}: off by over half a charge (v9)"); continue; }
+                    if (best != null && (members.Count < best.Count || (members.Count == best.Count && deviation >= bestDeviation))) { trace?.Add(Walked() + $", fits {fitted.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)}: fewer than z{bestZ}'s {best.Count}"); continue; }
                     // v5: a real envelope shows most of the isotopes averagine predicts for its mass; a few peaks that
                     // happen to sit one spacing apart in a dense spectrum do not.
                     double clusterMz = members.Sum(j => intensity[j] * mz[j]) / members.Sum(j => intensity[j]);
-                    if (members.Count < Math.Ceiling(0.5 * ExpectedIsotopes(z * (clusterMz - Constants.ProtonMass)))) continue;
+                    if (members.Count < Math.Ceiling(0.5 * ExpectedIsotopes(z * (clusterMz - Constants.ProtonMass)))) { trace?.Add(Walked() + ": under half the isotopes averagine expects (v5)"); continue; }
+                    trace?.Add(Walked() + $", fits {fitted.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)}: best so far");
                     best = members;
                     bestSteps = steps;
                     bestZ = z;
                     bestDeviation = deviation;
                     bestFitted = fitted;
                 }
-                if (best == null) continue;
+                if (best == null) { trace?.Add("  no walk kept"); continue; }
                 // v6: every other (or every third) isotope of a higher charge also walks as a cluster; it is not made.
-                if (HasPeaksBetweenIsotopes(best, spacing / bestZ, mz, intensity)) continue;
-                if (IsOnAFinerLattice(best, bestZ, mz, intensity)) continue;
+                if (HasPeaksBetweenIsotopes(best, spacing / bestZ, mz, intensity)) { trace?.Add($"  z{bestZ} ({best.Count} peaks): peaks between its isotopes (v6), not made"); continue; }
+                if (IsOnAFinerLattice(best, bestZ, mz, intensity)) { trace?.Add($"  z{bestZ} ({best.Count} peaks): on a finer lattice, not made"); continue; }
                 // v43: in a dense forest every step of a walk finds a peak by chance; such a cluster is no cluster.
-                if (IsChanceCluster(best, bestZ, mz, intensity, configuredTol)) continue;
+                if (IsChanceCluster(best, bestZ, mz, intensity, configuredTol)) { trace?.Add($"  z{bestZ} ({best.Count} peaks): chance at its local density (v43), not made"); continue; }
                 // v22: two envelopes on one isotope lattice, joined by their tails, are two species; keep the starting one.
                 (best, bestSteps) = SeparateJoinedEnvelopes(best, bestSteps!, bestZ, mz, intensity);
                 foreach (int j in best) assigned[j] = true;
@@ -1747,6 +1773,7 @@ namespace MassSpectrometry
                 // that charge too is left to the ladder (T-sim v1.2: 941 of 1,675 charge-kept clusters one charge high,
                 // and 26 of about 60,000 right ones).
                 int featureZ = spacing / bestZ >= 3 * configuredTol && !(bestFitted < bestZ - CompressedChargeMargin) ? bestZ : 0;
+                trace?.Add($"  made: z{bestZ}, {best.Count} peaks, charge {(featureZ > 0 ? "kept" : "left to the ladder")}");
                 // v21: a charge-certain cluster may be two species, one at its charge and one at a fraction of it.
                 var superposed = featureZ > 0 ? Superposed(best, bestSteps!, bestZ, mz, intensity) : null;
                 if (superposed is { } candidate)

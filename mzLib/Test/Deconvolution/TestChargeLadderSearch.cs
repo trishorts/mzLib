@@ -1090,6 +1090,23 @@ namespace Test.Deconvolution
         }
 
         [Test]
+        public void ExplainWalksTracesTheWalkStartedInItsRangeAndChangesNothing()
+        {
+            var peaks = Resolved(3_000, 2, 4e5, 1.3).Concat(Resolved(3_000, 3, 1e6, 1.3)).Concat(Resolved(3_000, 4, 6e5, 1.3)).ToList();
+            var (mz, y) = Spectrum(peaks);
+            var search = new ChargeLadderSearch(Options());
+            double z3 = (3_000 + 3 * Proton) / 3;
+
+            var before = search.Find(mz, y).Select(h => h.AverageMass).ToList();
+            var trace = search.ExplainWalks(mz, y, z3 - 0.6, z3 + 0.6);
+            var after = search.Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            Assert.That(trace, Has.Some.Contains("walks"));
+            Assert.That(trace, Has.Some.Contains("made: z3"), string.Join(" | ", trace));
+            Assert.That(after, Is.EqualTo(before), "tracing changes nothing the search reports");
+        }
+
+        [Test]
         public void ASmallProteinWithAFewResolvedChargeStatesIsFound()
         {
             // 3 kDa at z 2–4 (three charge states, fewer than MinCharges) with resolved isotopes, as at R ≥ 17.5k. The
