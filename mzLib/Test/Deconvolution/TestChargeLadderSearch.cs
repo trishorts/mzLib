@@ -342,6 +342,24 @@ namespace Test.Deconvolution
             Assert.That(masses.Any(x => Math.Abs(x - 35_034.70 / 3) < 3), Is.False, "a third of mix_7: " + all);
         }
 
+        [Test]
+        public void TheHighChargeMixScanAt140kReportsNoThirdOfMix7()
+        {
+            // T-sim v1.2 R140000_R3a_mix_high scan 26, run at R 140,000 as the evaluation runs it. v56's first form of v6
+            // (chance from the local density) let a walk at z 23 over every third isotope of mix_7's z 69 state stand:
+            // mix_7's own isotopes made the neighbourhood dense, so its in-between isotopes read as chance, and a third of
+            // mix_7 (11,677 Da) was reported (T-sim v1.2 140k R3a: harmonics 5 -> 14).
+            var (mz, y) = TSimScan("TSim_R140000_R3a_mix_high_scan26.tsv");
+            var options = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6) with { ResolvingPowerAt200 = 140_000 };
+
+            var masses = new ChargeLadderSearch(options).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - 35_034.70 / 3) < 3), Is.False, "a third of mix_7: " + all);
+            Assert.That(masses.Any(x => Math.Abs(x - 35_034.70) < 3), Is.True, "mix_7 lost: " + all);
+        }
+
         private static (double[] Mz, double[] Intensity) TSimScan(string file)
         {
             string path = System.IO.Path.Combine(TestContext.CurrentContext.TestDirectory, "Deconvolution", "TestData", file);
@@ -1131,6 +1149,25 @@ namespace Test.Deconvolution
 
             Assert.That(HeldAtCharge(search, mz, y, species, 9), Is.LessThan(MinClusterIsotopesForTests), "no z 9 cluster of every other isotope");
             Assert.That(HeldAtCharge(search, mz, y, species, 18), Is.GreaterThanOrEqualTo(species.Count - 2), "the z 18 cluster");
+        }
+
+        [Test]
+        public void ALargeProteinsOwnIsotopesDoNotExcuseEveryOtherIsotopeAsChance()
+        {
+            // T-sim v1.2 140k R3a on v56's first form: a large protein at high charge fills its own neighbourhood with
+            // isotopes, so a chance model from the local density took its in-between isotopes for chance and made the walk
+            // over every other isotope (a half: harmonics 5 -> 14 at 140k R3a). Here a 30 kDa species at z 30-50, resolved,
+            // over a light forest: no z 20 (half-charge) cluster of every other isotope of its z 40 state.
+            const double mass = 30_000.0;
+            double sigma = 0.0232 * Math.Sqrt(mass);
+            var peaks = Enumerable.Range(30, 21).SelectMany(z => Resolved(mass, z, 1e6 * Math.Exp(-0.5 * Math.Pow((z - 40) / 6.0, 2)), sigma))
+                .Where(p => p.Intensity > 2e4).ToList();
+            var z40 = Resolved(mass, 40, 1e6, sigma).Where(p => p.Intensity > 2e4).ToList();
+            var (mz, y) = Spectrum(peaks.Concat(DenseForest(20261209, 2e4).Where((_, k) => k % 6 == 0)));
+            var search = new ChargeLadderSearch(Options());
+
+            Assert.That(HeldAtCharge(search, mz, y, z40, 20), Is.LessThan(MinClusterIsotopesForTests), "no z 20 cluster of every other isotope of z 40");
+            Assert.That(HeldAtCharge(search, mz, y, z40, 40), Is.GreaterThanOrEqualTo(z40.Count - 3), "the z 40 cluster");
         }
 
         private const int MinClusterIsotopesForTests = 3;

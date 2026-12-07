@@ -2256,48 +2256,51 @@ namespace MassSpectrometry
         /// clusters (T-sim v1.2 R140000_R3a_mix_pierce scan 15: mix_7, 35,034.7 Da at z 42, lost isotopes 16, 19, 22 and
         /// 24; the walk at z 14 took 17, 20, 23, 26, 29 with one of four gaps full, and a ladder at a third of mix_7 stood in
         /// four scans). At f = 2 a gap has one position, so nothing changes there.</para>
-        /// <para>v56: the filled gaps must also be more than chance gives at the local density, as v43 asks of a walk. Each
-        /// gap's chance is that of a peak at least its floor in any of its f − 1 windows, from the density of such peaks
-        /// within ±1 Th (the cluster's own members left out); the chance of as many filled gaps (Poisson-binomial) must be
-        /// at most <see cref="MaxChanceClusterProbability"/>. In a dense forest random peaks fill half the gaps of any
-        /// cluster: at Jurkat R 240,000 (about 30 centroids per Th) v6 took the right-charge walk of species the engine
-        /// then missed for every other isotope of a higher charge (rep1 fract2 scan 3158, 6,657.6 Da at z 9: ten
-        /// isotopes, not made; in three other missed species' envelopes 54, 14 and 38 walks set aside by v6 against 2 to 4
-        /// clusters made). In sparse spectra the chance is about 0 and the test is v6's.</para>
+        /// <para>v56: the in-between positions must also be filled more often than positions off the f lattice in the same
+        /// gaps (at 1/4 and 3/4 of the spacing for f = 2, at 1/6 and 5/6 for f = 3), at the same floor and tolerance: the
+        /// binomial chance of as many filled in-between positions at the off-lattice positions' rate must be at most
+        /// <see cref="MaxChanceClusterProbability"/>. In a dense forest random peaks fill half the gaps of any cluster: at
+        /// Jurkat R 240,000 (about 30 centroids per Th) v6 took the right-charge walk of species the engine then missed for
+        /// every other isotope of a higher charge (rep1 fract2 scan 3158, 6,657.6 Da at z 9: ten isotopes, not made; in three
+        /// other missed species' envelopes 54, 14 and 38 walks set aside by v6 against 2 to 4 clusters made). Random peaks
+        /// fill the off-lattice positions as often; a charge f times higher fills its own positions only. A chance model from
+        /// the local density (v56's first form) failed there: a large protein's isotopes at high charge are the dense
+        /// neighbourhood, and its in-between isotopes read as chance (T-sim v1.2 R140000_R3a_mix_high scan 26: a third of
+        /// mix_7 from its z 69 state, 140k R3a harmonics 5 -> 14).</para>
         /// </summary>
         private bool HasPeaksBetweenIsotopes(List<int> members, double isotopeSpacingMz, double[] mz, double[] intensity)
         {
             var sorted = members.OrderBy(j => mz[j]).ToList();
-            var own = members.ToHashSet();
             int gaps = sorted.Count - 1;
             foreach (int f in new[] { 2, 3 })
             {
-                int occupied = 0;
-                var chance = new double[gaps];
+                int occupied = 0, latticeFilled = 0, latticeTotal = 0, offFilled = 0, offTotal = 0;
+                double[] off = f == 2 ? new[] { 0.25, 0.75 } : new[] { 1 / 6.0, 5 / 6.0 };
                 for (int a = 0; a < gaps; a++)
                 {
                     double floor = 0.2 * Math.Min(intensity[sorted[a]], intensity[sorted[a + 1]]);
-                    bool any = false;
-                    double windowWidth = 0;
-                    for (int j = 1; j < f; j++)
+                    bool Filled(double fraction)
                     {
-                        double target = mz[sorted[a]] + j * isotopeSpacingMz / f;
+                        double target = mz[sorted[a]] + fraction * isotopeSpacingMz;
                         // windows at 1/f of the spacing stay clear of the members themselves (v9)
                         double tol = Math.Min(_options.IsotopeTolerancePpm * 1e-6 * target, isotopeSpacingMz / (3 * f));
-                        windowWidth += 2 * tol;
-                        if (any) continue;
                         for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
-                            if (intensity[i] >= floor) { any = true; break; }
+                            if (intensity[i] >= floor) return true;
+                        return false;
+                    }
+                    bool any = false;
+                    for (int j = 1; j < f; j++)
+                    {
+                        latticeTotal++;
+                        if (Filled((double)j / f)) { latticeFilled++; any = true; }
                     }
                     if (any) occupied++;
-                    // v56: the chance of such a peak in this gap's windows at the local density of peaks at least the floor
-                    double centre = 0.5 * (mz[sorted[a]] + mz[sorted[a + 1]]);
-                    int dense = 0;
-                    for (int i = LowerBound(mz, centre - 1); i < mz.Length && mz[i] <= centre + 1; i++)
-                        if (intensity[i] >= floor && !own.Contains(i)) dense++;
-                    chance[a] = 1 - Math.Exp(-(dense / 2.0) * windowWidth);
+                    // v56: the same gap's positions off the f lattice, filled only by peaks that have nothing to do with it
+                    foreach (double q in off) { offTotal++; if (Filled(q)) offFilled++; }
                 }
-                if (2 * occupied >= gaps && AtLeastByChance(chance, occupied) <= MaxChanceClusterProbability) return true;
+                double offRate = (offFilled + 1.0) / (offTotal + 2.0);
+                if (2 * occupied >= gaps && AtLeastByChance(Enumerable.Repeat(offRate, latticeTotal).ToList(), latticeFilled) <= MaxChanceClusterProbability)
+                    return true;
             }
             return false;
         }
