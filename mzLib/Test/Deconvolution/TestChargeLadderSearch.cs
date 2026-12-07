@@ -1089,6 +1089,52 @@ namespace Test.Deconvolution
             }
         }
 
+        /// <summary>A dense forest of other species' peaks: about 30 centroids per Th over 500-1,100 Th, at intensities about
+        /// those of a weak species' isotopes (Jurkat at R 240,000, where the engine missed species v6 would not make).</summary>
+        private static IEnumerable<(double Mz, double Intensity)> DenseForest(int seed, double typical)
+        {
+            var rng = new Random(seed);
+            for (int k = 0; k < 30 * 600; k++)
+                yield return (500 + 600 * rng.NextDouble(), typical * Math.Exp(1.5 * (2 * rng.NextDouble() - 1)));
+        }
+
+        /// <summary>How many of a species' isotope peaks the largest cluster at charge z holds.</summary>
+        private static int HeldAtCharge(ChargeLadderSearch search, double[] mz, double[] y, IEnumerable<(double Mz, double Intensity)> species, int z)
+        {
+            var own = species.Select(p => Array.BinarySearch(mz, p.Mz)).Where(i => i >= 0).ToHashSet();
+            return search.Clusters(mz, y).Where(c => c.Z == z).Select(c => c.Members.Count(own.Contains)).DefaultIfEmpty(0).Max();
+        }
+
+        [Test]
+        public void AResolvedClusterInADenseScanIsNotTakenForEveryOtherIsotopeOfAHigherCharge()
+        {
+            // Jurkat rep1 fract2 scan 3158 (engine v55): a 6,657.6 Da species at z 9, ten resolved isotopes, among ~30 centroids
+            // per Th of other species' peaks. Random peaks at a fifth of the weaker isotope stood at half or a third of the
+            // spacing in half the gaps, so v6 took the cluster for every other isotope of z 18 and did not make it (CSD engine v56).
+            const double mass = 6_662.0;
+            var species = Resolved(mass, 9, 1e6, 0.0232 * Math.Sqrt(mass)).Where(p => p.Intensity > 1e5).ToList();
+            var (mz, y) = Spectrum(species.Concat(DenseForest(20261207, 2e5)));
+
+            int held = HeldAtCharge(new ChargeLadderSearch(Options()), mz, y, species, 9);
+
+            Assert.That(held, Is.GreaterThanOrEqualTo(species.Count - 2), $"the z 9 cluster holds {held} of the species' {species.Count} isotopes");
+        }
+
+        [Test]
+        public void InADenseScanEveryOtherIsotopeOfAHigherChargeIsStillNotACluster()
+        {
+            // The guard v6 was made for, in the same forest: the species at z 18, whose every other isotope walks at z 9.
+            const double mass = 13_324.0;
+            var species = Resolved(mass, 18, 1e6, 0.0232 * Math.Sqrt(mass)).Where(p => p.Intensity > 1e5).ToList();
+            var (mz, y) = Spectrum(species.Concat(DenseForest(20261208, 2e5)));
+            var search = new ChargeLadderSearch(Options());
+
+            Assert.That(HeldAtCharge(search, mz, y, species, 9), Is.LessThan(MinClusterIsotopesForTests), "no z 9 cluster of every other isotope");
+            Assert.That(HeldAtCharge(search, mz, y, species, 18), Is.GreaterThanOrEqualTo(species.Count - 2), "the z 18 cluster");
+        }
+
+        private const int MinClusterIsotopesForTests = 3;
+
         [Test]
         public void ExplainWalksTracesTheWalkStartedInItsRangeAndChangesNothing()
         {

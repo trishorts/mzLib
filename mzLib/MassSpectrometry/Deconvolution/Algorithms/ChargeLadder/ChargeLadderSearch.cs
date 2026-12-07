@@ -2231,6 +2231,20 @@ namespace MassSpectrometry
             return (lowZ, low, high);
         }
 
+        /// <summary>P(at least <paramref name="k"/> successes) for independent trials with the given probabilities (v56).</summary>
+        private static double AtLeastByChance(IReadOnlyList<double> p, int k)
+        {
+            if (k <= 0) return 1;
+            var dist = new double[p.Count + 1];
+            dist[0] = 1;
+            for (int i = 0; i < p.Count; i++)
+                for (int j = i + 1; j >= 0; j--)
+                    dist[j] = dist[j] * (1 - p[i]) + (j > 0 ? dist[j - 1] * p[i] : 0);
+            double tail = 0;
+            for (int j = k; j <= p.Count; j++) tail += dist[j];
+            return Math.Min(1, tail);
+        }
+
         /// <summary>
         /// True when at least half the gaps between consecutive cluster members hold a peak at a multiple of 1/f of the
         /// spacing (f = 2 or 3), at no less than a fifth of the weaker member's intensity: the cluster is then every f-th
@@ -2242,29 +2256,48 @@ namespace MassSpectrometry
         /// clusters (T-sim v1.2 R140000_R3a_mix_pierce scan 15: mix_7, 35,034.7 Da at z 42, lost isotopes 16, 19, 22 and
         /// 24; the walk at z 14 took 17, 20, 23, 26, 29 with one of four gaps full, and a ladder at a third of mix_7 stood in
         /// four scans). At f = 2 a gap has one position, so nothing changes there.</para>
+        /// <para>v56: the filled gaps must also be more than chance gives at the local density, as v43 asks of a walk. Each
+        /// gap's chance is that of a peak at least its floor in any of its f − 1 windows, from the density of such peaks
+        /// within ±1 Th (the cluster's own members left out); the chance of as many filled gaps (Poisson-binomial) must be
+        /// at most <see cref="MaxChanceClusterProbability"/>. In a dense forest random peaks fill half the gaps of any
+        /// cluster: at Jurkat R 240,000 (about 30 centroids per Th) v6 took the right-charge walk of species the engine
+        /// then missed for every other isotope of a higher charge (rep1 fract2 scan 3158, 6,657.6 Da at z 9: ten
+        /// isotopes, not made; in three other missed species' envelopes 54, 14 and 38 walks set aside by v6 against 2 to 4
+        /// clusters made). In sparse spectra the chance is about 0 and the test is v6's.</para>
         /// </summary>
         private bool HasPeaksBetweenIsotopes(List<int> members, double isotopeSpacingMz, double[] mz, double[] intensity)
         {
             var sorted = members.OrderBy(j => mz[j]).ToList();
+            var own = members.ToHashSet();
             int gaps = sorted.Count - 1;
             foreach (int f in new[] { 2, 3 })
             {
                 int occupied = 0;
+                var chance = new double[gaps];
                 for (int a = 0; a < gaps; a++)
                 {
                     double floor = 0.2 * Math.Min(intensity[sorted[a]], intensity[sorted[a + 1]]);
                     bool any = false;
-                    for (int j = 1; j < f && !any; j++)
+                    double windowWidth = 0;
+                    for (int j = 1; j < f; j++)
                     {
                         double target = mz[sorted[a]] + j * isotopeSpacingMz / f;
                         // windows at 1/f of the spacing stay clear of the members themselves (v9)
                         double tol = Math.Min(_options.IsotopeTolerancePpm * 1e-6 * target, isotopeSpacingMz / (3 * f));
+                        windowWidth += 2 * tol;
+                        if (any) continue;
                         for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
                             if (intensity[i] >= floor) { any = true; break; }
                     }
                     if (any) occupied++;
+                    // v56: the chance of such a peak in this gap's windows at the local density of peaks at least the floor
+                    double centre = 0.5 * (mz[sorted[a]] + mz[sorted[a + 1]]);
+                    int dense = 0;
+                    for (int i = LowerBound(mz, centre - 1); i < mz.Length && mz[i] <= centre + 1; i++)
+                        if (intensity[i] >= floor && !own.Contains(i)) dense++;
+                    chance[a] = 1 - Math.Exp(-(dense / 2.0) * windowWidth);
                 }
-                if (2 * occupied >= gaps) return true;
+                if (2 * occupied >= gaps && AtLeastByChance(chance, occupied) <= MaxChanceClusterProbability) return true;
             }
             return false;
         }
