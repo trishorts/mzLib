@@ -48,6 +48,26 @@ namespace Test.Deconvolution
             Assert.That(found[0].MaxCharge, Is.EqualTo(28));
         }
 
+        [Test]
+        public void ProbeRefinesGivenMassesOnTheWholeSpectrumAsExplainReadsThem()
+        {
+            var (mz, y) = Spectrum(Series(20_000, 18, 4, 1e6, 10, 28).Concat(Series(31_000, 25, 5, 2e5, 15, 40)));
+            var search = new ChargeLadderSearch(Options());
+
+            var probed = search.Probe(new[] { 20_000.3, 31_000.0, 25_123.4 }, mz, y);
+
+            Assert.That(probed, Has.Count.EqualTo(3));
+            var h = probed[0]!;
+            Assert.That(h.AverageMass, Is.EqualTo(20_000).Within(0.5));
+            Assert.That((h.MinCharge, h.MaxCharge), Is.EqualTo((10, 28)));
+            Assert.That(h.LogNullProbability, Is.LessThan(Math.Log(1e-6)));
+            Assert.That(search.Explain(20_000.3, mz, y),
+                Does.StartWith($"{h.AverageMass.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)} z10-28 "),
+                "the reading Explain prints");
+            Assert.That(probed[1]!.AverageMass, Is.EqualTo(31_000).Within(0.5));
+            Assert.That(probed[2] is null || probed[2]!.LogNullProbability > Math.Log(0.01), "no ladder at 25,123.4 Da");
+        }
+
         [Test, Explicit("diagnostic")]
         public void Diagnostic_LoneSeriesHypotheses()
         {

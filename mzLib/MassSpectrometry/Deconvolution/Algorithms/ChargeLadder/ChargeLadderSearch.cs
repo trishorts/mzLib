@@ -799,6 +799,23 @@ namespace MassSpectrometry
         }
 
         /// <summary>
+        /// Diagnostics: the refinement of each given mass on the unsubtracted spectrum, as <see cref="Explain"/> reads it with
+        /// no rounds of selection, or null where no hypothesis forms. The spectrum's features are built once. Results-neutral:
+        /// it changes nothing <see cref="Find"/> reports.
+        /// </summary>
+        internal List<LadderHypothesis?> Probe(IReadOnlyList<double> masses, double[] mz, double[] intensity)
+        {
+            var (fmz, spectrum, fz) = BuildFeatures(mz, intensity);
+            var probed = new List<LadderHypothesis?>(masses.Count);
+            foreach (double mass in masses)
+            {
+                var fy = (double[])spectrum.Clone();
+                probed.Add(Refine(mass, fmz, fy, spectrum, fz, null, null, false));
+            }
+            return probed;
+        }
+
+        /// <summary>
         /// Diagnostics: the refinement of one candidate mass on the unsubtracted spectrum, with each match's charge, m/z,
         /// observed and own (neighbour-capped) intensity, and the smooth fit; or why there is none.
         /// </summary>
