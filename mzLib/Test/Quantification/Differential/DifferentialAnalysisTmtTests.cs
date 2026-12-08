@@ -235,7 +235,8 @@ public class DifferentialAnalysisTmtTests
         foreach (string doi in new[] { "10.1074/mcp.RA120.002105", "10.1093/bioinformatics/btu305", "10.2202/1544-6115.1027", "10.1111/j.2517-6161.1995.tb02031.x" })
             Assert.That(method, Does.Contain("https://doi.org/" + doi));
         Assert.That(method, Does.Contain("Tukey, J. W.").And.Not.Contain("[6]").And.Not.Contain("\n6. Kuznetsova"), "no mixed model, so no reference for one");
-        Assert.That(result.Decisions.Single(d => d.Rule == DifferentialDecisionRules.Settings).Facts, Does.Contain("the MSstatsTMT method (Huang et al. 2020"));
+        Assert.That(result.Decisions.Single(d => d.Rule == DifferentialDecisionRules.Settings).Facts, Does.Contain("the MSstatsTMT method (Huang et al. 2020")
+            .And.Contain("normalization global_channel_median,"), "never the label-free default's name");
 
         Assert.That(Report(RunReference(2)), Does.Contain("linear mixed model by REML with Satterthwaite's degrees of freedom [6]").And.Contain("\n6. Kuznetsova"),
             "a sample injected twice");
