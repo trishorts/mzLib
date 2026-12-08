@@ -151,6 +151,13 @@ two files rather than needing macOS and Linux equivalents of them.
   stated. The weights are redistributed unmodified. Consumers exposing Chronologer predictions should
   surface the citation, as MetaMorpheus does for IsoDec.
 
+## Koina atom counts for Prosit — `PrositAtomCounts.tsv`
+
+- **Publisher:** Wilhelm lab
+- **Source:** https://github.com/wilhelm-lab/koina (`models/Prosit/Prosit_Preprocess_ac_gain` and `_ac_loss`), at `d1761699`
+- **Licence:** Apache License 2.0, https://www.apache.org/licenses/LICENSE-2.0
+- **Embedded in:** `PredictionClients.dll` (`PredictionClients/LocalModels/PrositAtomCounts.tsv`), reformatted as a table
+
 ## Thermo Fisher CommonCore — `ThermoFisher.CommonCore.*.dll`
 
 - **Publisher:** Thermo Fisher Scientific

@@ -155,7 +155,7 @@ internal static class Prosit2025ModificationRules
     /// (isotopes counted as their element) give the same H C N O P S counts as unimod.obo, so the checks below see
     /// what the server sees.
     /// </summary>
-    private static readonly Lazy<IReadOnlyDictionary<int, ChemicalFormula>> UnimodFormulas = new(() =>
+    internal static readonly Lazy<IReadOnlyDictionary<int, ChemicalFormula>> UnimodFormulas = new(() =>
         Mods.UnimodModifications
             .Where(mod => mod.ChemicalFormula != null && mod.DatabaseReference != null
                 && mod.DatabaseReference.TryGetValue("Unimod", out var ids) && ids.Count > 0 && int.TryParse(ids[0], out _))

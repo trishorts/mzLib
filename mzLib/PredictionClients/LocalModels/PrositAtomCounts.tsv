@@ -1,0 +1,66 @@
+# From wilhelm-lab/koina d1761699 (Apache-2.0): Prosit_Preprocess_ac_gain and _ac_loss, models/Prosit. An empty residue is a terminus.
+residue	unimod	gain	loss
+	1	H(4) C(2) N O	H(2) N
+	58	H(6) C(3) N O	H(2) N
+	59	H(6) C(3) N O	H(2) N
+	214	H(14) C(7) N(3) O	H(2) N
+	411	H(6) C(3) N O	H(2) N
+	730	H(26) C(14) N(5) O(3)	H(2) N
+	737	H(22) C(12) N(3) O(2)	H(2) N
+	2016	H(27) C(15) N(4) O(3)	H(2) N
+C	4	H(4) C(2) N O S	H S
+C	34	H(3) C S	H S
+C	35	H O S	H S
+C	312	H(6) C(3) N O(2) S(2)	H S
+C	1263	H(4) C(2) N O S	H S
+C	2062	H(25) C(14) N(4) O(3) S	H S
+D	34	H(3) C O(2)	H O(2)
+E	27	H(7) C(4) N(2)	H(9) C(4) N(2) O
+E	34	H(3) C O(2)	H O(2)
+H	21	H(2) O(3) N P	H N
+H	34	H(3) C N	H N
+H	35	H N O	H N
+I	34	H(4) C N	H(2) N
+K	1	H(4) C(2) N O	H(2) N
+K	4	H(5) C(2) N(2) O	H(2) N
+K	34	H(4) C N	H(2) N
+K	35	H(2) N O	H(2) N
+K	36	H(6) C(2) N	H(2) N
+K	37	H(8) C(3) N	H(2) N
+K	56	H(4) C(2) N O	H(2) N
+K	58	H(6) C(3) N O	H(2) N
+K	59	H(6) C(3) N O	H(2) N
+K	121	H(8) C(4) N(3) O(2)	H(2) N
+K	214	H(14) C(7) N(3) O	H(2) N
+K	535	H(31) C(16) N(8) O(4)	H(2) N
+K	730	H(26) C(14) N(5) O(3)	H(2) N
+K	737	H(22) C(12) N(3) O(2)	H(2) N
+K	1263	H(5) C(2) N(2) O	H(2) N
+K	1289	H(8) C(4) N O	H(2) N
+K	1293	H(23) C(13) N(6) O(6)	H(2) N
+K	1848	H(8) C(5) N O(3)	H(2) N
+K	1990	H(24) C(13) N(5) O(4) S	H(2) N
+K	2016	H(27) C(15) N(4) O(3)	H(2) N
+K	5634	H(6) C(3) N O	H(2) N
+K	12118	H(20) C(10) N(7) O(3)	H(2) N
+K	19903	H(19) C(10) N(4) O(3)	H(2) N
+K	129317	H(15) C(8) N(4) O(4)	H(2) N
+L	34	H(4) C N	H(2) N
+M	35	H(3) C O S	H(3) C S
+N	7	H O	H(2) N
+N	34	H(4) C(2) N O	H(2) C N O
+P	21	H(2) O(4) P	H O
+P	35	H(4) C(2) N O	H(4) C(2) N
+Q	7	H O	H(2) N
+Q	28	H(6) C(4) N O	H(9) C(4) N(2) O
+Q	34	H(4) C N	H(2) N
+R	7	O	H N
+R	34	H(4) C N	H(2) N
+R	36	H(6) C(2) N	H(2) N
+R	267		
+S	21	H(2) O(4) P	H O
+S	43	H(14) C(8) N O(6)	H O
+T	21	H(2) O(4) P	H O
+T	43	H(14) C(8) N O(6)	H O
+W	35	H O	H
+Y	21	H(2) O(4) P	H O
