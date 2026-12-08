@@ -1886,5 +1886,176 @@ namespace Test.Deconvolution
             }
             return Math.Min(0, best + Math.Log(thresholds.Count));
         }
+
+        [Test]
+        public void TheBinomialDecisionIsTheV56SumsToTheLastBit()
+        {
+            // CSD engine v57 (speed only): v56's chance tests summed a binomial tail position by position, O(n²); at Jurkat R
+            // 240,000 a walk's span at charge 150 holds hundreds of positions and the sum ran for every charge above the walk's.
+            // v57 sums with one probability (the same arithmetic), and bounds decide where the tail is far from alpha. Every
+            // decision must be the v56 sum's, with alpha at the sum's own value and one bit either side.
+            var rng = new Random(57);
+            for (int trial = 0; trial < 3000; trial++)
+            {
+                int n = rng.Next(0, 400);
+                double p = rng.Next(8) switch { 0 => 0, 1 => 1e-4 * rng.NextDouble(), 2 => 1 - 1e-6 * rng.NextDouble(), _ => rng.NextDouble() };
+                int k = rng.Next(4) == 0 ? rng.Next(-1, n + 3) : (int)Math.Round(n * p + rng.Next(-5, 25));
+                double v56 = V56AtLeastByChance(Enumerable.Repeat(p, n).ToList(), k);
+
+                Assert.That(BitConverter.DoubleToInt64Bits(ChargeLadderSearch.AtLeastByChance(n, p, k)), Is.EqualTo(BitConverter.DoubleToInt64Bits(v56)),
+                    $"n {n} p {p:R} k {k}");
+                foreach (double alpha in new[] { 1e-3, 1e-3 / 149, 1e-9, v56, Math.BitIncrement(v56), Math.BitDecrement(v56) })
+                {
+                    if (!(alpha > 0)) continue;
+                    Assert.That(ChargeLadderSearch.AtMostByChance(n, p, k, alpha), Is.EqualTo(v56 <= alpha), $"n {n} p {p:R} k {k} alpha {alpha:R}");
+                }
+            }
+        }
+
+        [TestCase("TSim_R140000_R3a_mix_high_scan26.tsv", 140_000)]
+        [TestCase("TSim_R140000_R3a_family_high_scan27.tsv", 140_000)]
+        [TestCase("TSim_R140000_R3a_family_pierce_scan9.tsv", 140_000)]
+        [TestCase("TSim_R140000_R3a_mix_high_scan26.tsv", 0)]
+        [TestCase("dense forest", 240_000)]
+        public void TheHigherChargeLatticeTestReadsPeaksAsV56ReadPositions(string file, int resolvingPower)
+        {
+            // CSD engine v57 (speed only): v56 looked up every lattice position at every charge above the walk's (hundreds of
+            // binary searches per charge); v57 places each peak of the span on its nearest position. The answer must be v56's
+            // for walks as the engine makes them, at every charge, with and without the resolving power.
+            var (mz, y) = file == "dense forest" ? DenseScan(57) : TSimScan(file);
+            var options = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6) with { ResolvingPowerAt200 = resolvingPower > 0 ? resolvingPower : null };
+            var search = new ChargeLadderSearch(options);
+            int compared = 0, lattices = 0;
+            var starts = Enumerable.Range(0, mz.Length).OrderByDescending(i => y[i]).Take(300).ToList();
+            foreach (int i in starts)
+            {
+                double configuredTol = options.IsotopeTolerancePpm * 1e-6 * mz[i];
+                foreach (int z in new[] { 1, 2, 3, 5, 8, 9, 13, 17, 19, 21, 26, 34, 46, 52 })
+                {
+                    double d = 1.00335483507 / z * search.CompressionAt(mz[i], z), tol = Math.Min(configuredTol, d / 3);
+                    var members = new List<int> { i };
+                    foreach (int dir in new[] { 1, -1 })
+                        for (int k = 1; ; k++)
+                        {
+                            double target = mz[i] + dir * k * d;
+                            int pick = -1;
+                            for (int j = WalkLowerBound(mz, target - tol); j < mz.Length && mz[j] <= target + tol; j++)
+                                if (j != i && y[j] > 0 && (pick < 0 || y[j] > y[pick])) pick = j;
+                            if (pick < 0) break;
+                            members.Add(pick);
+                        }
+                    if (members.Count < 3) continue;
+                    int? v57 = search.IsInAHigherChargeLattice(members, z, i, mz, y, configuredTol);
+                    int? v56 = V56IsInAHigherChargeLattice(search, options.MaxCharge, members, z, i, mz, y, configuredTol);
+                    Assert.That(v57, Is.EqualTo(v56), $"start {mz[i]:R} z {z} members {members.Count}");
+                    compared++;
+                    if (v56 != null) lattices++;
+                }
+            }
+            TestContext.WriteLine($"{compared} walks compared, {lattices} on a higher-charge lattice");
+            Assert.That(compared, Is.GreaterThan(100));
+        }
+
+        [TestCase("TSim_R140000_R3a_mix_high_scan26.tsv", 140_000)]
+        [TestCase("TSim_R140000_R3a_family_high_scan27.tsv", 140_000)]
+        [TestCase("TSim_R140000_R3a_family_pierce_scan9.tsv", 140_000)]
+        [TestCase("dense forest", 240_000)]
+        [TestCase("dense forest", 0)]
+        public void TheChecksMakeTheSameFeaturesInAnyOrder(string file, int resolvingPower)
+        {
+            // CSD engine v57 (speed only): when no walk is traced, v43's chance test runs first (it is the cheapest, and in a
+            // dense scan it sets aside most walks), before v6, the finer lattice and v56's higher-charge lattice. Each check
+            // only reads, so the order changes nothing made; traced walks keep the written order, for their reasons.
+            var (mz, y) = file == "dense forest" ? DenseScan(58) : TSimScan(file);
+            var options = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6) with { ResolvingPowerAt200 = resolvingPower > 0 ? resolvingPower : null };
+            var search = new ChargeLadderSearch(options);
+
+            var fast = search.Features(mz, y);
+            var written = search.FeaturesInWrittenOrder(mz, y);
+
+            Assert.That(fast.Charge.Count(c => c != 0), Is.GreaterThan(0), "clusters were made");
+            Assert.That(fast.Mz.Select(BitConverter.DoubleToInt64Bits), Is.EqualTo(written.Mz.Select(BitConverter.DoubleToInt64Bits)));
+            Assert.That(fast.Intensity.Select(BitConverter.DoubleToInt64Bits), Is.EqualTo(written.Intensity.Select(BitConverter.DoubleToInt64Bits)));
+            Assert.That(fast.Charge, Is.EqualTo(written.Charge));
+        }
+
+        /// <summary>A dense isotope-resolved scan: species at 5-40 kDa over their charge states, inside a forest of about 30
+        /// centroids per Th (Jurkat at R 240,000).</summary>
+        private static (double[] Mz, double[] Intensity) DenseScan(int seed)
+        {
+            var rng = new Random(seed);
+            var peaks = new List<(double Mz, double Intensity)>(DenseForest(seed, 2e4));
+            for (int s = 0; s < 25; s++)
+            {
+                double m = 5_000 + 35_000 * rng.NextDouble(), muZ = 0.0011 * m, sigma = 0.25 * Math.Sqrt(m) / 4;
+                double height = 2e4 * Math.Exp(4 * rng.NextDouble());
+                for (int z = Math.Max(1, (int)(0.6 * muZ)); z <= (int)(1.4 * muZ); z++)
+                    peaks.AddRange(Resolved(m, z, height * Math.Exp(-0.5 * Math.Pow((z - muZ) / (0.2 * muZ), 2)), sigma));
+            }
+            return Spectrum(peaks.Where(p => p.Mz >= 500 && p.Mz <= 1_100));
+        }
+
+        private static int WalkLowerBound(double[] values, double target)
+        {
+            int lo = 0, hi = values.Length;
+            while (lo < hi) { int mid = (lo + hi) >> 1; if (values[mid] < target) lo = mid + 1; else hi = mid; }
+            return lo;
+        }
+
+        /// <summary>CSD engine v56's binomial tail, position by position (the reference v57 is held to).</summary>
+        private static double V56AtLeastByChance(IReadOnlyList<double> p, int k)
+        {
+            if (k <= 0) return 1;
+            var dist = new double[p.Count + 1];
+            dist[0] = 1;
+            for (int i = 0; i < p.Count; i++)
+                for (int j = i + 1; j >= 0; j--)
+                    dist[j] = dist[j] * (1 - p[i]) + (j > 0 ? dist[j - 1] * p[i] : 0);
+            double tail = 0;
+            for (int j = k; j <= p.Count; j++) tail += dist[j];
+            return Math.Min(1, tail);
+        }
+
+        /// <summary>CSD engine v56's higher-charge lattice test, every position looked up (the reference v57 is held to).</summary>
+        private static int? V56IsInAHigherChargeLattice(ChargeLadderSearch search, int maxCharge, List<int> members, int z, int start,
+            double[] mz, double[] intensity, double configuredTol)
+        {
+            double lo = members.Min(j => mz[j]), hi = members.Max(j => mz[j]), span = hi - lo;
+            double own = 1.00335483507 / z * search.CompressionAt(mz[start], z);
+            if (span <= 0) return null;
+            double floor = 0.2 * members.Min(j => intensity[j]);
+            int first = WalkLowerBound(mz, lo), total = 0;
+            for (int i = first; i < mz.Length && mz[i] <= hi; i++) if (intensity[i] >= floor) total++;
+            int charges = maxCharge - z;
+            if (charges <= 0) return null;
+            double alpha = ChargeLadderSearch.MaxChanceClusterProbability / charges;
+            for (int c = z + 1; c <= maxCharge; c++)
+            {
+                double d = 1.00335483507 / c * search.CompressionAt(mz[start], c), tol = Math.Min(configuredTol, d / 3);
+                int kLo = (int)Math.Ceiling((lo - mz[start]) / d), kHi = (int)Math.Floor((hi - mz[start]) / d);
+                int all = kHi - kLo + 1, positions = 0, filled = 0, onLattice = 0;
+                if (all < 3) continue;
+                for (int k = kLo; k <= kHi; k++)
+                {
+                    double target = mz[start] + k * d;
+                    int here = 0;
+                    for (int i = WalkLowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++) if (intensity[i] >= floor) here++;
+                    onLattice += here;
+                    double offset = (target - mz[start]) / own;
+                    if (Math.Abs(offset - Math.Round(offset)) * own <= tol) continue;
+                    positions++;
+                    if (here > 0) filled++;
+                }
+                if (positions < 3 || filled < 3) continue;
+                double offWidth = span - all * 2 * tol;
+                if (offWidth <= 0) continue;
+                double rate = Math.Max(0, total - onLattice) / offWidth;
+                double p = 1 - Math.Exp(-rate * 2 * tol);
+                if (V56AtLeastByChance(Enumerable.Repeat(p, positions).ToList(), filled) <= alpha) return c;
+            }
+            return null;
+        }
     }
 }

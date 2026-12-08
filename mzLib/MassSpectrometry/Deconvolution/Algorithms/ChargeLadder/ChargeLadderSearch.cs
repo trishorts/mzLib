@@ -1553,6 +1553,16 @@ namespace MassSpectrometry
             finally { _walkTrace = null; }
         }
 
+        /// <summary>Tests: the features with every walk traced, so each walk's checks run in their written order (v57 runs
+        /// v43's chance test first when nothing is traced).</summary>
+        internal (double[] Mz, double[] Intensity, int[] Charge) FeaturesInWrittenOrder(double[] mz, double[] intensity)
+        {
+            _walkTrace = new List<string>();
+            _walkTraceRange = (double.NegativeInfinity, double.PositiveInfinity);
+            try { return BuildFeatures(mz, intensity); }
+            finally { _walkTrace = null; }
+        }
+
         /// <summary>The isotope clusters this search makes of a spectrum (diagnostics: their charges against the truth).</summary>
         internal List<(int Z, bool ChargeKept, int[] Members)> Clusters(double[] mz, double[] intensity)
         {
@@ -1616,7 +1626,7 @@ namespace MassSpectrometry
         /// over 2.5 line widths (the maxima sit at the isotopes) or under 0.4 (the isotopes merge, and the walk finds no
         /// cluster); 1 where the envelope shows no separate maxima. Cached for every search, per resolving power, charge
         /// and whole m/z.</summary>
-        private double CompressionAt(double mz, int z)
+        internal double CompressionAt(double mz, int z)
         {
             if (_options.ResolvingPowerAt200 is not double r || z >= CompressionMaxCharge) return 1;
             double fwhm = Math.Pow(mz, 1.5) / (r * Math.Sqrt(200)), ratio = 1.00335483507 / z / fwhm;
@@ -1755,11 +1765,15 @@ namespace MassSpectrometry
                     bestFitted = fitted;
                 }
                 if (best == null) { trace?.Add("  no walk kept"); continue; }
+                // v57 (speed only): untraced, v43's chance test runs first: it is the cheapest, and in a dense scan it sets
+                // aside most walks. Each check only reads, so their order changes nothing made; traced walks keep the
+                // written order below, for their reasons.
+                if (trace == null && IsChanceCluster(best, bestZ, mz, intensity, configuredTol)) continue;
                 // v6: every other (or every third) isotope of a higher charge also walks as a cluster; it is not made.
                 if (HasPeaksBetweenIsotopes(best, spacing / bestZ, mz, intensity)) { trace?.Add($"  z{bestZ} ({best.Count} peaks): peaks between its isotopes (v6), not made"); continue; }
                 if (IsOnAFinerLattice(best, bestZ, mz, intensity)) { trace?.Add($"  z{bestZ} ({best.Count} peaks): on a finer lattice, not made"); continue; }
                 // v43: in a dense forest every step of a walk finds a peak by chance; such a cluster is no cluster.
-                if (IsChanceCluster(best, bestZ, mz, intensity, configuredTol)) { trace?.Add($"  z{bestZ} ({best.Count} peaks): chance at its local density (v43), not made"); continue; }
+                if (trace != null && IsChanceCluster(best, bestZ, mz, intensity, configuredTol)) { trace.Add($"  z{bestZ} ({best.Count} peaks): chance at its local density (v43), not made"); continue; }
                 // v56: a walk threaded through a regular isotope lattice of a higher charge is that lattice walked at a wrong charge.
                 if (IsInAHigherChargeLattice(best, bestZ, i, mz, intensity, configuredTol) is int lattice) { trace?.Add($"  z{bestZ} ({best.Count} peaks): its span is a z{lattice} lattice, not made"); continue; }
                 // v22: two envelopes on one isotope lattice, joined by their tails, are two species; keep the starting one.
@@ -2251,7 +2265,11 @@ namespace MassSpectrometry
         /// isotopes; judged against off-lattice positions it no longer does, as an incommensurate lattice fills those too.
         /// In a random forest the positions of any lattice through the start fill at the off-lattice rate.
         /// </summary>
-        private int? IsInAHigherChargeLattice(List<int> members, int z, int start, double[] mz, double[] intensity, double configuredTol)
+        /// <remarks>v57 (speed only, the same answer): each peak of the span is placed on its nearest position at c, where
+        /// v56 looked every position up (a window is at most a third of the spacing wide, so a peak can stand in one window
+        /// only, and the window tests are v56's own); positions are counted only where three or more are filled; and the
+        /// binomial chance is decided by <see cref="AtMostByChance"/>.</remarks>
+        internal int? IsInAHigherChargeLattice(List<int> members, int z, int start, double[] mz, double[] intensity, double configuredTol)
         {
             double lo = members.Min(j => mz[j]), hi = members.Max(j => mz[j]), span = hi - lo;
             double own = 1.00335483507 / z * CompressionAt(mz[start], z);
@@ -2262,30 +2280,47 @@ namespace MassSpectrometry
             int charges = _options.MaxCharge - z;
             if (charges <= 0) return null;
             double alpha = MaxChanceClusterProbability / charges;
+            // every peak at or above the floor that a window can hold: windows are at most the configured tolerance wide
+            // around positions within the span
+            var near = new List<double>();
+            for (int i = LowerBound(mz, lo - 2 * configuredTol); i < mz.Length && mz[i] <= hi + 2 * configuredTol; i++)
+                if (intensity[i] >= floor) near.Add(mz[i]);
+            if (near.Count < MinClusterIsotopesForLattice) return null; // no charge can fill three positions
             for (int c = z + 1; c <= _options.MaxCharge; c++)
             {
                 double d = 1.00335483507 / c * CompressionAt(mz[start], c), tol = Math.Min(configuredTol, d / 3);
                 int kLo = (int)Math.Ceiling((lo - mz[start]) / d), kHi = (int)Math.Floor((hi - mz[start]) / d);
-                int all = kHi - kLo + 1, positions = 0, filled = 0, onLattice = 0;
+                int all = kHi - kLo + 1, filled = 0, onLattice = 0, lastK = int.MinValue;
                 if (all < MinClusterIsotopesForLattice) continue;
-                for (int k = kLo; k <= kHi; k++)
+                foreach (double x in near) // in m/z order, so a position's peaks come together
                 {
+                    int k = (int)Math.Round((x - mz[start]) / d);
+                    if (k < kLo || k > kHi) continue;
                     double target = mz[start] + k * d;
-                    int here = 0;
-                    for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++) if (intensity[i] >= floor) here++;
-                    onLattice += here;
+                    if (!(x >= target - tol && x <= target + tol)) continue;
+                    onLattice++;
+                    if (k == lastK) continue;
+                    lastK = k;
                     // a position on the walk's own grid holds the walk's own isotope: no evidence of another lattice
                     double offset = (target - mz[start]) / own;
                     if (Math.Abs(offset - Math.Round(offset)) * own <= tol) continue;
-                    positions++;
-                    if (here > 0) filled++;
+                    filled++;
                 }
-                if (positions < MinClusterIsotopesForLattice || filled < MinClusterIsotopesForLattice) continue;
+                if (filled < MinClusterIsotopesForLattice) continue;
                 double offWidth = span - all * 2 * tol;
                 if (offWidth <= 0) continue;
+                int positions = 0;
+                for (int k = kLo; k <= kHi; k++)
+                {
+                    double target = mz[start] + k * d;
+                    double offset = (target - mz[start]) / own;
+                    if (Math.Abs(offset - Math.Round(offset)) * own <= tol) continue;
+                    positions++;
+                }
+                if (positions < MinClusterIsotopesForLattice) continue;
                 double rate = Math.Max(0, total - onLattice) / offWidth;
                 double p = 1 - Math.Exp(-rate * 2 * tol);
-                if (AtLeastByChance(Enumerable.Repeat(p, positions).ToList(), filled) <= alpha) return c;
+                if (AtMostByChance(positions, p, filled, alpha)) return c;
             }
             return null;
         }
@@ -2293,18 +2328,50 @@ namespace MassSpectrometry
         /// <summary>The fewest lattice positions a span must hold for <see cref="IsInAHigherChargeLattice"/> to judge it.</summary>
         private const int MinClusterIsotopesForLattice = 3;
 
-        /// <summary>P(at least <paramref name="k"/> successes) for independent trials with the given probabilities (v56).</summary>
-        private static double AtLeastByChance(IReadOnlyList<double> p, int k)
+        /// <summary>P(X ≥ <paramref name="k"/>) for X ~ Binomial(<paramref name="n"/>, <paramref name="p"/>), summed
+        /// trial by trial (v56's arithmetic, with one probability for every trial: v57).</summary>
+        internal static double AtLeastByChance(int n, double p, int k)
         {
             if (k <= 0) return 1;
-            var dist = new double[p.Count + 1];
+            Span<double> dist = n + 1 <= 1024 ? stackalloc double[n + 1] : new double[n + 1];
+            dist.Clear();
             dist[0] = 1;
-            for (int i = 0; i < p.Count; i++)
+            for (int i = 0; i < n; i++)
                 for (int j = i + 1; j >= 0; j--)
-                    dist[j] = dist[j] * (1 - p[i]) + (j > 0 ? dist[j - 1] * p[i] : 0);
+                    dist[j] = dist[j] * (1 - p) + (j > 0 ? dist[j - 1] * p : 0);
             double tail = 0;
-            for (int j = k; j <= p.Count; j++) tail += dist[j];
+            for (int j = k; j <= n; j++) tail += dist[j];
             return Math.Min(1, tail);
+        }
+
+        /// <summary>The smallest alpha <see cref="AtMostByChance"/> decides by bounds (v57).</summary>
+        internal const double MinBoundedAlpha = 1e-250;
+
+        /// <summary>
+        /// Whether <see cref="AtLeastByChance"/>(n, p, k) is at most <paramref name="alpha"/> (CSD engine v57, speed only).
+        /// The sum is O(n²); bounds decide first where the tail is far from alpha. P(X = k) is a lower bound on the tail, and
+        /// for k above n·p the Chernoff bound exp(−n·D(k/n ‖ p)) an upper bound; each decides only beyond a margin of 1e-6 in
+        /// ln alpha, far past the rounding of the bounds and of the sum. Otherwise the sum decides, as before. Below
+        /// <see cref="MinBoundedAlpha"/> the sum's terms reach the subnormal range, where it is no longer that precise, and
+        /// the sum alone decides (the engine's alphas are 1e-3 over at most 150 charges).
+        /// </summary>
+        internal static bool AtMostByChance(int n, double p, int k, double alpha)
+        {
+            if (k >= 1 && k <= n && p > 0 && p < 1 && alpha >= MinBoundedAlpha)
+            {
+                const double margin = 1e-6;
+                double lnAlpha = Math.Log(alpha);
+                double lnTerm = MathNet.Numerics.SpecialFunctions.FactorialLn(n) - MathNet.Numerics.SpecialFunctions.FactorialLn(k)
+                    - MathNet.Numerics.SpecialFunctions.FactorialLn(n - k) + k * Math.Log(p) + (n - k) * Math.Log(1 - p);
+                if (lnTerm > lnAlpha + margin) return false;
+                double a = (double)k / n;
+                if (a > p)
+                {
+                    double divergence = a * Math.Log(a / p) + (a < 1 ? (1 - a) * Math.Log((1 - a) / (1 - p)) : 0);
+                    if (-n * divergence < lnAlpha - margin) return true;
+                }
+            }
+            return AtLeastByChance(n, p, k) <= alpha;
         }
 
         /// <summary>
@@ -2357,11 +2424,24 @@ namespace MassSpectrometry
                         if (Filled((double)j / f)) { latticeFilled++; any = true; }
                     }
                     if (any) occupied++;
+                }
+                // v57: the off-lattice positions are read only where half the gaps are occupied (the same answer)
+                if (2 * occupied < gaps) continue;
+                for (int a = 0; a < gaps; a++)
+                {
+                    double floor = 0.2 * Math.Min(intensity[sorted[a]], intensity[sorted[a + 1]]);
                     // v56: the same gap's positions off the f lattice, filled only by peaks that have nothing to do with it
-                    foreach (double q in off) { offTotal++; if (Filled(q)) offFilled++; }
+                    foreach (double q in off)
+                    {
+                        offTotal++;
+                        double target = mz[sorted[a]] + q * isotopeSpacingMz;
+                        double tol = Math.Min(_options.IsotopeTolerancePpm * 1e-6 * target, isotopeSpacingMz / (3 * f));
+                        for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++)
+                            if (intensity[i] >= floor) { offFilled++; break; }
+                    }
                 }
                 double offRate = (offFilled + 1.0) / (offTotal + 2.0);
-                if (2 * occupied >= gaps && AtLeastByChance(Enumerable.Repeat(offRate, latticeTotal).ToList(), latticeFilled) <= MaxChanceClusterProbability)
+                if (AtMostByChance(latticeTotal, offRate, latticeFilled, MaxChanceClusterProbability))
                     return true;
             }
             return false;
