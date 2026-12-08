@@ -204,13 +204,45 @@ public class DifferentialAnalysisTmtTests
     [Test]
     public void TheReportSaysTheChannelsWereShiftedOnTheirMedians()
     {
-        var result = Run();
-
-        string report = StatisticalReportWriter.Build(result.Metadata, result.Rows, result.Diagnostics, result.Decisions).Markdown;
+        string report = Report(Run());
 
         Assert.That(report, Does.Contain("median log2 intensity in each plex run").And.Not.Contain("0 reference peptides"));
         Assert.That(report, Does.Contain("each sample's median protein was evened, over the proteins with a value in every sample (at least 103"));
-        Assert.That(report, Does.Contain("median polish").And.Contain("Huang et al., 2020").And.Not.Contain("robust weighting on"));
+        Assert.That(report, Does.Not.Contain("robust weighting on"));
+    }
+
+    private static string Report(DifferentialAnalysisResult result) =>
+        StatisticalReportWriter.Build(result.Metadata, result.Rows, result.Diagnostics, result.Decisions).Markdown;
+
+    /// <summary>
+    /// The report says at its top that the MSstatsTMT method was used, then gives its eight steps as this run took them, where
+    /// mzLib differs from the R package, and the references. The decisions file's settings line names the method too.
+    /// </summary>
+    [Test]
+    public void TheReportGivesTheMSstatsTMTMethodItsDifferencesAndItsReferences()
+    {
+        var result = RunReference(1);
+        string report = Report(result);
+
+        Assert.That(report.IndexOf("estimated by the **MSstatsTMT method** (Huang et al., 2020)", StringComparison.Ordinal),
+            Is.InRange(0, report.IndexOf("## 1. Methods", StringComparison.Ordinal)), "before everything else");
+        string method = report[report.IndexOf("### The MSstatsTMT method", StringComparison.Ordinal)..report.IndexOf("## 2. Design", StringComparison.Ordinal)];
+        for (int step = 1; step <= 8; step++) Assert.That(method, Does.Contain($"\n{step}. **"));
+        Assert.That(method, Does.Contain("3. **Channel normalization.** Each channel's median").And.Contain("5. **Protein normalization.** In each plex run")
+            .And.Contain("by least squares. No value was down-weighted").And.Contain("| normalization | ion medians | ion medians, then protein medians |"));
+        Assert.That(method, Does.Contain("The 40 protein groups with two or more usable ions, and the 4 with one ion in one plex run (`moderated_t`)"));
+        Assert.That(method, Does.Contain("not the R package").And.Contain("| missing values | imputed").And.Contain("| plex runs | a random effect | a fixed effect |"));
+        foreach (string doi in new[] { "10.1074/mcp.RA120.002105", "10.1093/bioinformatics/btu305", "10.2202/1544-6115.1027", "10.1111/j.2517-6161.1995.tb02031.x" })
+            Assert.That(method, Does.Contain("https://doi.org/" + doi));
+        Assert.That(method, Does.Contain("Tukey, J. W.").And.Not.Contain("[6]").And.Not.Contain("\n6. Kuznetsova"), "no mixed model, so no reference for one");
+        Assert.That(result.Decisions.Single(d => d.Rule == DifferentialDecisionRules.Settings).Facts, Does.Contain("the MSstatsTMT method (Huang et al. 2020"));
+
+        Assert.That(Report(RunReference(2)), Does.Contain("linear mixed model by REML with Satterthwaite's degrees of freedom [6]").And.Contain("\n6. Kuznetsova"),
+            "a sample injected twice");
+        Assert.That(Report(RunReference(1, new DifferentialSettings())), Does.Contain("5. **Protein normalization.** None: too few proteins")
+            .And.Contain("3. **Channel normalization.** Each channel's median").And.Not.Contain("| normalization |"), "44 proteins, fewer than 100");
+        Assert.That(Report(RunReference(1, new DifferentialSettings { Normalization = SharedPeptideNormalization.None })), Does.Contain("3. **Channel normalization.** None.")
+            .And.Contain("5. **Protein normalization.** None.\n").And.Contain("| normalization | ion medians | none |"));
     }
 
     private static List<Dictionary<string, string>> Read(string file)

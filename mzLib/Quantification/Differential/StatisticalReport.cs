@@ -116,6 +116,9 @@ public static class StatisticalReportWriter
         md.Append($"Analysis `{metadata.AnalysisId}` (`{DifferentialMetadata.Version}`). Generated from `")
             .Append(DifferentialResultWriter.MetadataFileName).Append("` and `").Append(DifferentialResultWriter.ResultsFileName)
             .Append("`; nothing here is written by hand.\n\n");
+        if (ProteinsSummarized(metadata))
+            md.Append("Protein changes were estimated by the **MSstatsTMT method** (Huang et al., 2020). Section 1 gives every step, where mzLib ")
+                .Append("differs from the R package, and the references.\n\n");
         Methods(md, metadata, ordered);
         Design(md, metadata);
         Results(md, ordered);
@@ -212,12 +215,7 @@ public static class StatisticalReportWriter
             md.Append(".\n");
         }
         md.Append('\n');
-        if (m.Models.Any(x => x.ModelUsed is DifferentialConstants.ProteinSummary or DifferentialConstants.ProteinSummaryReduced))
-            md.Append("**Protein summary.** Each protein's ions were summarized to one log2 value per plex run and sample by Tukey's median ")
-                .Append("polish, and the values were tested with a linear model and moderated variances, as MSstatsTMT does (Huang et al., 2020, ")
-                .Append("Mol. Cell. Proteomics 19, 1706; Smyth, 2004, Stat. Appl. Genet. Mol. Biol. 3, 3). Unlike MSstatsTMT's defaults, nothing ")
-                .Append("was imputed, each plex run is a fixed effect, and no reference channel is used. No value was down-weighted.\n\n");
-        else if (m.Settings.Robust) md.Append("Outlying values were down-weighted (robust weighting on).\n\n");
+        if (m.Settings.Robust && !ProteinsSummarized(m)) md.Append("Outlying values were down-weighted (robust weighting on).\n\n");
 
         md.Append($"**Tests.** Every comparison is tested two-sided. Each estimate is reported with its standard error, a ")
             .Append($"{Num(m.Settings.CiLevel * 100)}% confidence interval (t-based, on the stated degrees of freedom), its test ")
@@ -236,6 +234,74 @@ public static class StatisticalReportWriter
             .Append("adjusted p < 0.05 in section 3 are descriptive only (ASA statements, 2016 and 2019).\n\n");
         if (m.Settings.Seed is { } seed)
             md.Append($"**Seed.** Random seed: {seed.ToString(CultureInfo.InvariantCulture)}.\n\n");
+        if (ProteinsSummarized(m)) IsobaricMethod(md, m, rows);
+    }
+
+    /// <summary>Whether the run tested isobaric protein summaries (<see cref="IsobaricProteinSummary"/>).</summary>
+    private static bool ProteinsSummarized(DifferentialMetadata m) =>
+        m.Models.Any(x => x.ModelUsed is DifferentialConstants.ProteinSummary or DifferentialConstants.ProteinSummaryReduced);
+
+    /// <summary>The isobaric method as this run used it: its steps, where it differs from MSstatsTMT, and its references.</summary>
+    private static void IsobaricMethod(StringBuilder md, DifferentialMetadata m, IReadOnlyList<DifferentialResult> rows)
+    {
+        bool proteins = m.Normalization.Any(n => n.Setting == IsobaricNormalization.ChannelThenProteinMedian);
+        bool channels = proteins || m.Normalization.Any(n => n.Setting == IsobaricNormalization.GlobalChannelMedian);
+        bool mixed = m.Models.Any(x => x.DfMethod == DifferentialConstants.DfSatterthwaite);
+        int Tested(bool oneIon) => rows.Where(r => DifferentialStatus.IsFitted(r.Status) && r.ModelUsed == DifferentialConstants.ModeratedT == oneIon)
+            .Select(r => (r.Stratum, r.FeatureId)).Distinct().Count();
+
+        md.Append("### The MSstatsTMT method\n\n")
+            .Append("Isobaric (TMT or iTRAQ) protein changes were estimated by the method of MSstatsTMT [1], the isobaric member of the MSstats ")
+            .Append("family [2]: each protein's ions are summarized to one value per sample, and those values are tested with a linear model. ")
+            .Append("The calculation is mzLib's own, not the R package. An ion is a peptide with its modifications and charge; a plex run is ")
+            .Append("one injection of a plex, all its fractions together.\n\n")
+            .Append("1. **One value per ion and plex run.** Of an ion's identifications in a plex run, the one with the largest summed reporter ")
+            .Append("intensity was used. An ion with a reporter in only one or two channels was left out.\n")
+            .Append("2. **Ions used.** Those of peptides unique to one protein group, with a value in at least 2 of the stratum's samples. ")
+            .Append("Pooled reference and unused channels were left out.\n")
+            .Append("3. **Channel normalization.** ").Append(channels
+                ? "Each channel's median log2 ion intensity was made equal, over all plex runs.\n"
+                : "None.\n")
+            .Append("4. **Protein summary.** In each plex run, Tukey's median polish [3] of a protein's log2 ion values gave it one value per ")
+            .Append("sample, setting aside each ion's own level (as R's medpolish: at most 10 rounds, tolerance 0.01). No missing value was imputed.\n")
+            .Append("5. **Protein normalization.** ").Append(proteins
+                ? "In each plex run, each sample's median protein was made equal, over the proteins with a value in every sample. A plex run " +
+                  "left as it was is in the normalization warnings above.\n"
+                : channels ? "None: too few proteins had a value in every sample (see the normalization warnings above).\n" : "None.\n")
+            .Append("6. **Test.** Each protein's values were fitted to their plex run and the design, as the model formulas above show, by least squares")
+            .Append(mixed
+                ? ", or as a linear mixed model by REML with Satterthwaite's degrees of freedom [6] where a sample was injected more than once or an " +
+                  "individual has several samples. A protein whose values cannot estimate every random term was fitted without it, and moderated apart"
+                : "").Append(". No value was down-weighted.\n")
+            .Append("7. **Moderation.** The proteins' variances were moderated by empirical Bayes [4]. ")
+            .Append($"The {Int(Tested(oneIon: false))} protein groups with two or more usable ions, and the {Int(Tested(oneIon: true))} with one ion in ")
+            .Append($"one plex run (`{DifferentialConstants.ModeratedT}`), were moderated separately{(m.Strata.Count > 1 ? " (counted once per stratum)" : "")}.\n")
+            .Append("8. **Multiple testing.** Benjamini-Hochberg [5].\n\n");
+
+        md.Append("Where this differs from MSstatsTMT 2.20.0's defaults:\n\n| | MSstatsTMT | here |\n|---|---|---|\n")
+            .Append("| missing values | imputed before the polish, by an accelerated failure time model | not imputed |\n")
+            .Append("| pooled reference channels | used to align the plex runs | not used |\n")
+            .Append("| plex runs | a random effect | a fixed effect |\n")
+            .Append(proteins ? "| normalization | ion medians | ion medians, then protein medians |\n"
+                : channels ? "" : "| normalization | ion medians | none |\n")
+            .Append("| variances | moderated only if asked | moderated |\n\n");
+
+        md.Append("References:\n\n")
+            .Append("1. Huang, T.; Choi, M.; Tzouros, M.; Golling, S.; Pandya, N. J.; Banfai, B.; Dunkley, T.; Vitek, O. MSstatsTMT: Statistical ")
+            .Append("Detection of Differentially Abundant Proteins in Experiments with Isobaric Labeling and Multiple Mixtures. *Mol. Cell. ")
+            .Append("Proteomics* **2020**, 19 (10), 1706-1723. https://doi.org/10.1074/mcp.RA120.002105\n")
+            .Append("2. Choi, M.; Chang, C.-Y.; Clough, T.; Broudy, D.; Killeen, T.; MacLean, B.; Vitek, O. MSstats: an R package for statistical ")
+            .Append("analysis of quantitative mass spectrometry-based proteomic experiments. *Bioinformatics* **2014**, 30 (17), 2524-2526. ")
+            .Append("https://doi.org/10.1093/bioinformatics/btu305\n")
+            .Append("3. Tukey, J. W. *Exploratory Data Analysis*; Addison-Wesley: Reading, MA, **1977**.\n")
+            .Append("4. Smyth, G. K. Linear Models and Empirical Bayes Methods for Assessing Differential Expression in Microarray Experiments. ")
+            .Append("*Stat. Appl. Genet. Mol. Biol.* **2004**, 3 (1), 1-25. https://doi.org/10.2202/1544-6115.1027\n")
+            .Append("5. Benjamini, Y.; Hochberg, Y. Controlling the False Discovery Rate: A Practical and Powerful Approach to Multiple Testing. ")
+            .Append("*J. R. Stat. Soc. B* **1995**, 57 (1), 289-300. https://doi.org/10.1111/j.2517-6161.1995.tb02031.x\n")
+            .Append(mixed
+                ? "6. Kuznetsova, A.; Brockhoff, P. B.; Christensen, R. H. B. lmerTest Package: Tests in Linear Mixed Effects Models. *J. Stat. " +
+                  "Softw.* **2017**, 82 (13), 1-26. https://doi.org/10.18637/jss.v082.i13\n"
+                : "").Append('\n');
     }
 
     private static string NormalizationSentence(DifferentialNormalizationInfo n) => n.Setting switch

@@ -457,7 +457,7 @@ public static class DifferentialAnalysis
                 $"method {s.Method}; robust weighting {(_robust ? "on (moderated_t rows, and fits with 4 or fewer residual df within samples, are not reweighted)" : "off")}; " +
                 $"normalization {s.Normalization}, reference-set floor {s.NormalizationFloor}; at least {s.MinimumSamplesPerSide} " +
                 $"samples with a value per side; interval level {s.CiLevel}; batch {(spec.FitBatch ? "fitted" : "not fitted")}" +
-                $"{(_isobaric ? " (each plex run is a fixed effect); each protein's ions summarized by median polish within a plex run" : "")}; random terms: only those each protein's values can estimate");
+                $"{(_isobaric ? " (each plex run is a fixed effect); the MSstatsTMT method (Huang et al. 2020, doi:10.1074/mcp.RA120.002105): each protein's ions summarized by median polish within a plex run" : "")}; random terms: only those each protein's values can estimate");
         }
 
         // ---- one stratum ----
