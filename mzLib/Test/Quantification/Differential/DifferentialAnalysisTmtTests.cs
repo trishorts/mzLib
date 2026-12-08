@@ -314,5 +314,10 @@ public class DifferentialAnalysisTmtTests
         Assert.That((normalization.Setting, normalization.ReferenceSetSize), Is.EqualTo((IsobaricNormalization.GlobalChannelMedian, 0)));
         Assert.That(normalization.Warnings, Has.Count.EqualTo(2).And.Some.Contains("plex1.run1: ").And.Some.Contains("fewer than 100"));
         Assert.That(result.Rows.Select(r => r.Normalization), Is.All.EqualTo(IsobaricNormalization.GlobalChannelMedian));
+
+        var evened = RunReference(1).Metadata.Normalization.Single().PerSampleShift;
+        Assert.That(evened.Keys, Is.EquivalentTo(normalization.PerSampleShift.Keys).And.Count.EqualTo(12));
+        Assert.That(evened.Select(s => Math.Abs(s.Value - normalization.PerSampleShift[s.Key])), Is.All.InRange(1e-6, 0.5),
+            "a sample's recorded shift holds both steps");
     }
 }
