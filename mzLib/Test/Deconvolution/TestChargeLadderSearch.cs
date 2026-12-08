@@ -587,6 +587,64 @@ namespace Test.Deconvolution
             Assert.That(masses.Any(x => Math.Abs(x - 16_822.03) < 10), Is.False, "a third of Protein AG: " + all);
         }
 
+        /// <summary>A crowded isotope-resolved scan of unrelated species each seen at one charge state only: about 2.5 resolved
+        /// clusters per Th over 500-1,100 Th, at charges 5-30 (Jurkat at R 240,000, where one-scan target features were as
+        /// many as one-scan decoy features, engine v57). Any series made of these is a coincidence of unrelated clusters.</summary>
+        private static List<(double Mz, double Intensity)> SingleChargeCrowd(int seed)
+        {
+            var rng = new Random(seed);
+            var peaks = new List<(double Mz, double Intensity)>();
+            for (int s = 0; s < 1_500; s++)
+            {
+                int z = 5 + rng.Next(26);
+                double mz = 500 + 600 * rng.NextDouble(), m = z * (mz - Proton);
+                peaks.AddRange(Resolved(m, z, 1e5 * Math.Exp(2 * rng.NextDouble()), 0.0232 * Math.Sqrt(m)));
+            }
+            return peaks.Where(p => p.Mz >= 500 && p.Mz <= 1_100).ToList();
+        }
+
+        [Test]
+        public void InACrowdedScanUnrelatedClustersAtOneMassAreJudgedAgainstHowOftenSuchCoincidencesOccur()
+        {
+            // Engine v58 (CSD, 2026-12-08): two charge states fixed by resolved clusters made a series certain (v4), with no
+            // chance test. On crowded scans clusters at a consistent mass coincide by chance: on Jurkat rep1 fract5 one-scan
+            // target features were 8,705 and one-scan decoy features 8,745, nearly all with lnP0 = -inf. The coincidences are
+            // now judged against the density of clusters fixed at each window's charge near it.
+            var (mz, y) = Spectrum(SingleChargeCrowd(20261208));
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            Assert.That(found.Count, Is.LessThanOrEqualTo(2), $"{found.Count} series from unrelated single-charge clusters: " +
+                string.Join(", ", found.Take(10).Select(h => $"{h.AverageMass:F1} z{h.MinCharge}-{h.MaxCharge} lnP0 {h.LogNullProbability:F1}")));
+        }
+
+        [Test]
+        public void InACrowdedScanASpeciesWithManyResolvedChargeStatesIsStillReported()
+        {
+            const double mass = 13_500.0;
+            var species = Enumerable.Range(10, 8).SelectMany(z => Resolved(mass, z, 4e5, 0.0232 * Math.Sqrt(mass))).ToList();
+            var (mz, y) = Spectrum(SingleChargeCrowd(20261208).Concat(species));
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            Assert.That(found.Any(h => Math.Abs(h.AverageMass - mass) < 2), Is.True,
+                "the 13,500 Da species at z 10-17: " + string.Join(", ", found.Select(h => $"{h.AverageMass:F1}")));
+        }
+
+        [Test]
+        public void InASparseScanTwoResolvedChargeStatesStillMakeASpecies()
+        {
+            // nothing else in the scan: two clusters at one mass cannot be a coincidence of other clusters
+            const double mass = 5_200.0;
+            var species = new[] { 6, 8 }.SelectMany(z => Resolved(mass, z, 1e6, 0.0232 * Math.Sqrt(mass))).ToList();
+            var (mz, y) = Spectrum(species);
+
+            var found = new ChargeLadderSearch(Options()).Find(mz, y);
+
+            Assert.That(found.Any(h => Math.Abs(h.AverageMass - mass) < 2), Is.True,
+                "the 5,200 Da species at z 6 and 8: " + string.Join(", ", found.Select(h => $"{h.AverageMass:F1}")));
+        }
+
         [Test]
         public void InADenseForestChanceClustersDoNotMakeAThirdOfAProteinCertain()
         {

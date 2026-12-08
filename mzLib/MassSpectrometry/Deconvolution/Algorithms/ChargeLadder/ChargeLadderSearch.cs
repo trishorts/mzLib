@@ -1172,12 +1172,18 @@ namespace MassSpectrometry
             // read from (v20) and that subtraction takes with it.
             var read = matches.Select(m => WindowSum(mass, m.Charge, offset, mz, intensity, featureCharge, claimed, m.PeakIndex, touched, rel)).ToList();
             double explained = read.Sum();
-            // Two or more charge states fixed by resolved isotope clusters are not chance (v4). The chance model is one of
-            // single peaks, so it reads the matched peaks themselves.
-            double logNull = matches.Count(m => Certain(featureCharge[m.PeakIndex], m.Charge)) >= 2
-                ? double.NegativeInfinity
+            // Two or more charge states fixed by resolved isotope clusters (v4) are judged against how often clusters fixed at
+            // those charges coincide at one mass by chance (v58): where no such cluster stands near any window, as in a sparse
+            // scan, that is never, as v4 had it. Where the coincidence is not rare enough, the single-peak chance model reads
+            // the matched peaks themselves, as for a series without clusters.
+            int certainWindows = matches.Count(m => Certain(featureCharge[m.PeakIndex], m.Charge));
+            double coincidence = certainWindows >= 2
+                ? ClusterCoincidenceLogProbability(mass, zLo, zHi, abstaining, certainWindows, mz, featureCharge, offset, rel)
+                : 0;
+            double logNull = certainWindows >= 2 && coincidence <= Math.Log(_options.MaxNullProbability)
+                ? coincidence
                 : deferNull ? double.NaN
-                : LogNullProbability(mass, zLo, zHi, abstaining, matches.Select(m => intensity[m.PeakIndex]).ToList(), mz, spectrum, offset);
+                : Math.Min(coincidence, LogNullProbability(mass, zLo, zHi, abstaining, matches.Select(m => intensity[m.PeakIndex]).ToList(), mz, spectrum, offset));
             // The reported (apex) charge stays the tallest matched peak's (v29): it sets each report's charge stratum for the
             // calibrated FDR, which was designed and measured on it, and v27's move to the largest window moved reports
             // between strata (T-sim v1.2, 17.5k z 11-20: 505 targets on v26, 347 on v27).
@@ -1346,6 +1352,44 @@ namespace MassSpectrometry
         /// neighbour of that intensity counts, as in v3; a series far above its neighbours is no longer taken for chance
         /// because weak peaks crowd it (CSD engine v7).
         /// </summary>
+        /// <summary>
+        /// ln P that clusters fixed at each window's charge, standing at random at their local density, would give a series
+        /// this many charge-certain windows beside its first (CSD engine v58). In each window (as <see cref="LogNullProbability"/>
+        /// lays them out: non-abstaining charges zLo-zHi) the clusters fixed at that window's charge within ±
+        /// <see cref="ChargeLadderOptions.LocalDensityHalfWindow"/> Th, the series' own envelope excluded, give a density ρ, and
+        /// the window holds one by chance with probability 1 − exp(−ρ·width), width = 2·tolerance·(m/z). The mean over the L
+        /// windows is the binomial p; the series' first certain window anchors its mass, so the tail is P(X ≥ k − 1) over the
+        /// other L − 1. With no such cluster near any window the coincidence is impossible: −∞, as v4 had every two-cluster
+        /// series. On crowded resolved scans v4's rule certified chance: on Jurkat rep1 fract5 (R 240,000) one-scan target
+        /// features were 8,705 and one-scan decoy features 8,745, nearly every report with lnP0 = −∞.
+        /// </summary>
+        internal double ClusterCoincidenceLogProbability(double mass, int zLo, int zHi, IReadOnlySet<int> abstaining, int certainWindows,
+            double[] mz, int[] featureCharge, double offset, double relativeTolerance)
+        {
+            if (certainWindows < 2) return 0;
+            var windows = Enumerable.Range(zLo, zHi - zLo + 1).Where(z => !abstaining.Contains(z)).ToList();
+            int n = windows.Count;
+            if (n < 2) return 0;
+            double halfWindow = _options.LocalDensityHalfWindow, ownMass = OwnEnvelopeHalfWidth(mass), sum = 0;
+            foreach (int label in windows)
+            {
+                double z = label + offset, target = mass / z + Constants.ProtonMass;
+                double own = Math.Min(halfWindow * 0.9, ownMass / z + relativeTolerance * target);
+                int count = 0;
+                for (int i = LowerBound(mz, target - halfWindow); i < mz.Length && mz[i] <= target + halfWindow; i++)
+                    if (Math.Abs(mz[i] - target) >= own && CertainAt(featureCharge[i], label)) count++;
+                double width = 2 * relativeTolerance * target, span = 2 * (halfWindow - own);
+                sum += 1 - Math.Exp(-count / span * width);
+            }
+            double p = sum / n;
+            if (!(p > 0)) return double.NegativeInfinity;
+            return UpperTailLn(Math.Min(p, 1 - 1e-12), n - 1, Math.Min(certainWindows - 1, n - 1));
+        }
+
+        /// <summary>Whether a feature is a cluster fixed at this charge: a resolved cluster labelled with it, or a form of an
+        /// unmixed cluster walked at it (as <see cref="Certain"/> reads a matched window's feature).</summary>
+        private static bool CertainAt(int code, int charge) => Label(code) == charge || (IsForm(code) && WalkCharge(code) == charge);
+
         internal double LogNullProbability(double mass, int zLo, int zHi, IReadOnlySet<int> abstaining, IReadOnlyList<double> matchedIntensities,
             double[] mz, double[] intensity, double offset)
         {
