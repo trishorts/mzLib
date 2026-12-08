@@ -1760,9 +1760,12 @@ namespace MassSpectrometry
                 if (IsOnAFinerLattice(best, bestZ, mz, intensity)) { trace?.Add($"  z{bestZ} ({best.Count} peaks): on a finer lattice, not made"); continue; }
                 // v43: in a dense forest every step of a walk finds a peak by chance; such a cluster is no cluster.
                 if (IsChanceCluster(best, bestZ, mz, intensity, configuredTol)) { trace?.Add($"  z{bestZ} ({best.Count} peaks): chance at its local density (v43), not made"); continue; }
+                // v56: a walk threaded through a regular isotope lattice of a higher charge is that lattice walked at a wrong charge.
+                if (IsInAHigherChargeLattice(best, bestZ, i, mz, intensity, configuredTol) is int lattice) { trace?.Add($"  z{bestZ} ({best.Count} peaks): its span is a z{lattice} lattice, not made"); continue; }
                 // v22: two envelopes on one isotope lattice, joined by their tails, are two species; keep the starting one.
                 (best, bestSteps) = SeparateJoinedEnvelopes(best, bestSteps!, bestZ, mz, intensity);
                 foreach (int j in best) assigned[j] = true;
+
                 double w = best.Sum(j => intensity[j]);
                 // v11: a cluster walked at a tolerance tighter than the configured one (spacing under three configured
                 // tolerances) is at the edge of resolution, where peaks pull together and the spacing reads short; it is
@@ -2230,6 +2233,65 @@ namespace MassSpectrometry
                 return null;
             return (lowZ, low, high);
         }
+
+        /// <summary>
+        /// The higher charge whose isotope lattice the walk's span is, or null (CSD engine v56). Through the walk's starting
+        /// peak, for each charge c above the walk's up to MaxCharge, the lattice positions at c's spacing across the walk's
+        /// m/z span are counted as filled when a peak at no less than a fifth of the walk's weakest member stands within the
+        /// isotope tolerance (or a third of c's spacing where tighter); only positions off the walk's own isotope grid count,
+        /// since a multiple of z holds the walk's own isotopes and they are no evidence of another lattice. The chance of a filled position is read from the
+        /// span's peaks off that lattice (their density over the span outside the lattice windows), so a lattice does not
+        /// raise its own baseline, and the binomial chance of as many filled positions must be at most
+        /// <see cref="MaxChanceClusterProbability"/> over the number of charges tried. A walk a regular higher-charge lattice
+        /// explains, with at least as many filled positions as the walk has members, is that lattice threaded at a wrong
+        /// charge: at high charge a 10 ppm window is a large share of the spacing, and a walk at another charge finds a peak
+        /// at nearly every step. In T-sim v1.2 R140000_R3a_family_high scan 27 the five forms of a 39.8 kDa family stand at
+        /// z 69 on nearly one lattice; its own z 69 walk stopped at a missing isotope (4 peaks, under v5's count), and a walk
+        /// at z 52 took 13 of its isotopes and read 30,058.7 Da. v6 had set such walks aside for the peaks between their
+        /// isotopes; judged against off-lattice positions it no longer does, as an incommensurate lattice fills those too.
+        /// In a random forest the positions of any lattice through the start fill at the off-lattice rate.
+        /// </summary>
+        private int? IsInAHigherChargeLattice(List<int> members, int z, int start, double[] mz, double[] intensity, double configuredTol)
+        {
+            double lo = members.Min(j => mz[j]), hi = members.Max(j => mz[j]), span = hi - lo;
+            double own = 1.00335483507 / z * CompressionAt(mz[start], z);
+            if (span <= 0) return null;
+            double floor = 0.2 * members.Min(j => intensity[j]);
+            int first = LowerBound(mz, lo), total = 0;
+            for (int i = first; i < mz.Length && mz[i] <= hi; i++) if (intensity[i] >= floor) total++;
+            int charges = _options.MaxCharge - z;
+            if (charges <= 0) return null;
+            double alpha = MaxChanceClusterProbability / charges;
+            for (int c = z + 1; c <= _options.MaxCharge; c++)
+            {
+                double d = 1.00335483507 / c * CompressionAt(mz[start], c), tol = Math.Min(configuredTol, d / 3);
+                int kLo = (int)Math.Ceiling((lo - mz[start]) / d), kHi = (int)Math.Floor((hi - mz[start]) / d);
+                int all = kHi - kLo + 1, positions = 0, filled = 0, onLattice = 0;
+                if (all < MinClusterIsotopesForLattice) continue;
+                for (int k = kLo; k <= kHi; k++)
+                {
+                    double target = mz[start] + k * d;
+                    int here = 0;
+                    for (int i = LowerBound(mz, target - tol); i < mz.Length && mz[i] <= target + tol; i++) if (intensity[i] >= floor) here++;
+                    onLattice += here;
+                    // a position on the walk's own grid holds the walk's own isotope: no evidence of another lattice
+                    double offset = (target - mz[start]) / own;
+                    if (Math.Abs(offset - Math.Round(offset)) * own <= tol) continue;
+                    positions++;
+                    if (here > 0) filled++;
+                }
+                if (positions < MinClusterIsotopesForLattice || filled < MinClusterIsotopesForLattice) continue;
+                double offWidth = span - all * 2 * tol;
+                if (offWidth <= 0) continue;
+                double rate = Math.Max(0, total - onLattice) / offWidth;
+                double p = 1 - Math.Exp(-rate * 2 * tol);
+                if (AtLeastByChance(Enumerable.Repeat(p, positions).ToList(), filled) <= alpha) return c;
+            }
+            return null;
+        }
+
+        /// <summary>The fewest lattice positions a span must hold for <see cref="IsInAHigherChargeLattice"/> to judge it.</summary>
+        private const int MinClusterIsotopesForLattice = 3;
 
         /// <summary>P(at least <paramref name="k"/> successes) for independent trials with the given probabilities (v56).</summary>
         private static double AtLeastByChance(IReadOnlyList<double> p, int k)

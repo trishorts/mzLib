@@ -360,6 +360,27 @@ namespace Test.Deconvolution
             Assert.That(masses.Any(x => Math.Abs(x - 35_034.70) < 3), Is.True, "mix_7 lost: " + all);
         }
 
+        [TestCase("TSim_R140000_R3a_family_high_scan27.tsv", 30_058.7)]
+        [TestCase("TSim_R140000_R3a_family_pierce_scan9.tsv", 30_112.9)]
+        [TestCase("TSim_R140000_R3a_family_pierce_scan9.tsv", 17_108.7)]
+        public void AFamilysLeftoverIsotopesWalkedAtAnotherChargeAreNoSpecies(string file, double falseMass)
+        {
+            // T-sim v1.2 R140000_R3a_family scenarios at R 140,000: five forms of a 39.8 kDa protein (base, +16, +42, +80, -18
+            // Da) on nearly one isotope lattice at high charge. v56b (v6 against off-lattice positions) reported masses that
+            // are none of them, from walks over the family's leftover isotopes at another charge (at z 52 over its z 69
+            // states for 30,058.7 Da), which v6 had set aside for the peaks between their isotopes (CSD engine v56).
+            var (mz, y) = TSimScan(file);
+            var options = new ChargeLadderOptions(MinCharge: 1, MaxCharge: 150, MinMass: 2_000, MaxMass: 80_000,
+                RelativeTolerance: 300e-6, MinCharges: 4, MaxNullProbability: 1e-6) with { ResolvingPowerAt200 = 140_000 };
+
+            var masses = new ChargeLadderSearch(options).Find(mz, y).Select(h => h.AverageMass).ToList();
+
+            string all = string.Join(", ", masses.Select(x => x.ToString("F2")));
+            Assert.That(masses.Any(x => Math.Abs(x - falseMass) < 3), Is.False, "a mass of no species: " + all);
+            foreach (double form in new[] { 39_846.68, 39_862.67, 39_926.68 })
+                Assert.That(masses.Any(x => Math.Abs(x - form) < 3), Is.True, $"family form {form} lost: " + all);
+        }
+
         private static (double[] Mz, double[] Intensity) TSimScan(string file)
         {
             string path = System.IO.Path.Combine(TestContext.CurrentContext.TestDirectory, "Deconvolution", "TestData", file);
