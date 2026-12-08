@@ -166,7 +166,7 @@ public static class DifferentialConstants
     /// <summary>The definition every abundance row follows.</summary>
     public const string DefinitionId = "QuantProject:DEF-DIFF-ABUNDANCE v1";
     /// <summary>The framework's version string.</summary>
-    public const string MethodVersion = "diff-1.1";
+    public const string MethodVersion = "diff-1.2";
     /// <summary>
     /// The input role the runner gives the table it analyses (<c>DEF-DIFF-META</c> <c>inputs</c>): no file name, and the
     /// sha256 of the table's canonical text (ruling 10). It is always the first input.
@@ -189,6 +189,16 @@ public static class DifferentialConstants
     /// estimate them (ruling 16), moderated in its own family (ruling 17).
     /// </summary>
     public const string MixedModelReduced = "peptide_mixed_model_reduced";
+    /// <summary>
+    /// An isobaric protein with two or more usable ions in plex runs: its <see cref="IsobaricProteinSummary"/> values, tested on
+    /// its plex runs and the design (REQ-QP-15 PLAN 6k).
+    /// </summary>
+    public const string ProteinSummary = "protein_summary";
+    /// <summary>
+    /// <see cref="ProteinSummary"/> fitted with fewer random terms than the stratum's layout calls for, because the protein's
+    /// values cannot estimate them (ruling 16), moderated in its own family (ruling 17).
+    /// </summary>
+    public const string ProteinSummaryReduced = "protein_summary_reduced";
     /// <summary>The moderated t-test, for one usable peptide.</summary>
     public const string ModeratedT = "moderated_t";
     /// <summary>The mixed model's df.</summary>
@@ -271,7 +281,8 @@ public sealed class DifferentialAnalysisResult
 /// no usable unique peptide; a side with no value; fewer than 2 samples with a value on a side; the group's own data
 /// cannot separate the comparison (its design reduced to what its observations estimate, ruling 1); the fit's outcome.
 /// Groups with two or more usable peptides (label-free) or ions in plex runs (isobaric) are fitted by
-/// <see cref="NestedMixedModel"/>; one by <see cref="LinearModel"/> and the moderated t-test (ruling 6). Each model's
+/// <see cref="NestedMixedModel"/>, label-free on the peptides and isobaric on the group's <see cref="IsobaricProteinSummary"/>,
+/// which is never reweighted; one by <see cref="LinearModel"/> and the moderated t-test (ruling 6). Each model's
 /// fits share one variance prior over every reduced design (<c>ModerateContrasts</c> over parts; ruling 5: fewer than 3
 /// fitted, no prior). Benjamini–Hochberg runs once per family over both models' rows (ruling 4).
 /// </para>
@@ -353,6 +364,10 @@ public static class DifferentialAnalysis
         private readonly DifferentialRequest _request;
         private readonly int _maxThreads;
         private readonly bool _isobaric;
+        // Reweighting makes an isobaric fit's standard errors too small, so a protein summary is never reweighted (PLAN 6k).
+        private readonly bool _robust;
+        // The random terms an isobaric stratum's layout calls for; null for a label-free table.
+        private RandomStructure? _structure;
         private readonly string _analysisId;
         private readonly IReadOnlyList<DifferentialInput> _inputs;
         private readonly string? _basis;
@@ -377,6 +392,7 @@ public static class DifferentialAnalysis
             _request = request;
             _maxThreads = maxThreads;
             _isobaric = request.IsobaricTable is not null;
+            _robust = request.Settings.Robust && !_isobaric;
             // The table the runner analyses is the first input, by its canonical sha256 (ruling 10), so the analysis id
             // changes whenever the data do; the caller's inputs follow in its order.
             string tableSha256 = _isobaric ? request.IsobaricTable!.Sha256() : request.Table!.Sha256();
@@ -408,8 +424,8 @@ public static class DifferentialAnalysis
             }
             else _designWarnings.AddRange(_request.Table!.Warnings);
 
-            // Model A's ion-in-run terms absorb every plex run's level, so plex is never also a batch column for an isobaric
-            // table (ruling 14, as corrected 2026-11-10); a label-free design keeps DesignSpec's FitBatch.
+            // The plex-run terms absorb every plex run's level, so plex is never also a batch column for an isobaric table
+            // (ruling 14, as corrected 2026-11-10); a label-free design keeps DesignSpec's FitBatch.
             var spec = _isobaric ? _request.Spec with { FitBatch = false } : _request.Spec;
             foreach (var design in AnalysisDesign.ByStratum(_request.Samples, spec))
                 Stratum(design);
@@ -438,10 +454,10 @@ public static class DifferentialAnalysis
         {
             var s = _request.Settings;
             return string.Create(CultureInfo.InvariantCulture,
-                $"method {s.Method}; robust weighting {(s.Robust ? "on (moderated_t rows, and fits with 4 or fewer residual df within samples, are not reweighted)" : "off")}; " +
+                $"method {s.Method}; robust weighting {(_robust ? "on (moderated_t rows, and fits with 4 or fewer residual df within samples, are not reweighted)" : "off")}; " +
                 $"normalization {s.Normalization}, reference-set floor {s.NormalizationFloor}; at least {s.MinimumSamplesPerSide} " +
                 $"samples with a value per side; interval level {s.CiLevel}; batch {(spec.FitBatch ? "fitted" : "not fitted")}" +
-                $"{(_isobaric ? " (each ion's plex run is a fixed effect)" : "")}; random terms: only those each protein's values can estimate");
+                $"{(_isobaric ? " (each plex run is a fixed effect); each protein's ions summarized by median polish within a plex run" : "")}; random terms: only those each protein's values can estimate");
         }
 
         // ---- one stratum ----
@@ -477,7 +493,6 @@ public static class DifferentialAnalysis
                 groupInfo = _tmt!.ProteinGroups;
                 candidates = IsobaricCandidates(_tmt!, sampleMap);
                 normalization = _tmtNormalization?.Setting ?? SharedPeptideNormalization.None;
-                if (_tmtNormalization is not null) _normalization.Add(IsobaricNormalizationInfo(stratum, sampleMap));
             }
             else
             {
@@ -513,6 +528,15 @@ public static class DifferentialAnalysis
             if (left.Count > 0)
                 _decisions.Add(new DifferentialDecision(DifferentialDecisionRules.RowSet, stratum, _basis, null, null,
                     string.Join("; ", left.Select(kv => $"{kv.Key} {kv.Value}")), "left out of the row set: no rows"));
+            if (_isobaric)
+            {
+                var summary = IsobaricProteinSummary.Summarize(features, included, _request.Settings.NormalizationFloor,
+                    even: normalization != SharedPeptideNormalization.None);
+                features = summary.Features;
+                _structure = summary.Structure;
+                if (summary.Shifts.Count > 0) normalization = IsobaricNormalization.ChannelThenProteinMedian;
+                if (_tmtNormalization is not null) _normalization.Add(IsobaricNormalizationInfo(stratum, sampleMap, normalization, summary));
+            }
             _sampleLog2.Add(_isobaric
                 ? IsobaricSampleLog2(stratum, sampleMap, included)
                 : LabelFreeSampleLog2(stratum, normalizedTable!, included));
@@ -783,28 +807,33 @@ public static class DifferentialAnalysis
             int[] tested, string normalization)
         {
             var toFit = plans.Where(p => p.Design is not null && p.Contrasts.Any(c => c.Status is null)).ToList();
-            // Ruling 17: a protein whose values cannot estimate every random term its labels call for (ruling 16) is moderated
-            // in a family of its own; the model says which, before fitting, from the code Fit uses.
-            foreach (var p in toFit.Where(p => p.Values!.NuisanceLevels.Count > 1))
+            // Ruling 17: a protein whose values cannot estimate every random term its labels (isobaric: its stratum's layout) call
+            // for (ruling 16) is moderated in a family of its own; the model says which, before fitting, from the code Fit uses.
+            foreach (var p in toFit.Where(p => p.Values!.UsableLevels > 1))
             {
                 p.Problem = Problem(p);
                 var estimableStructure = NestedMixedModel.StructureOf(p.Problem, estimableRandomTermsOnly: true);
-                p.Reduced = estimableStructure is not null && estimableStructure != NestedMixedModel.StructureOf(p.Problem);
+                p.Reduced = estimableStructure is not null && estimableStructure != (_structure ?? NestedMixedModel.StructureOf(p.Problem));
             }
-            var single = toFit.Where(p => p.Values!.NuisanceLevels.Count == 1).GroupBy(p => p.Design!.CommonKey, StringComparer.Ordinal)
+            var single = toFit.Where(p => p.Values!.UsableLevels == 1).GroupBy(p => p.Design!.CommonKey, StringComparer.Ordinal)
                 .OrderBy(g => g.Key, StringComparer.Ordinal).ToList();
             var estimable = contrasts.Where(c => c.Estimability == AnalysisDesign.Estimable).Select(c => c.Contrast).ToList();
 
             // Mixed model per family (ruling 17) and kept-column group, one pooled moderation per family.
             foreach (bool reduced in new[] { false, true })
-                FitMixedFamily(design, toFit.Where(p => p.Values!.NuisanceLevels.Count > 1 && p.Reduced == reduced).ToList(),
-                    estimable, tested, reduced ? DifferentialConstants.MixedModelReduced : DifferentialConstants.MixedModel);
+                FitMixedFamily(design, toFit.Where(p => p.Values!.UsableLevels > 1 && p.Reduced == reduced).ToList(),
+                    estimable, tested, ModelName(reduced));
 
             // One usable level: the moderated t-test, its own pooled prior.
             FitSinglePeptideFamily(design, single, estimable);
 
             foreach (var plan in plans) Rows(design, plan, normalization);
         }
+
+        /// <summary>The model of a protein with two or more usable levels.</summary>
+        private string ModelName(bool reduced) => _isobaric
+            ? reduced ? DifferentialConstants.ProteinSummaryReduced : DifferentialConstants.ProteinSummary
+            : reduced ? DifferentialConstants.MixedModelReduced : DifferentialConstants.MixedModel;
 
         /// <summary>One family of peptide-model features: fits per kept-column group, then one pooled moderation and prior.</summary>
         private void FitMixedFamily(AnalysisDesign design, List<FeaturePlan> family, List<Contrast> estimable, int[] tested, string model)
@@ -819,14 +848,14 @@ public static class DifferentialAnalysis
                 var names = first.KeptCommon.Select(j => design.ColumnNames[j]).ToArray();
                 var problems = members.Select(p => p.Problem!).ToList();
                 // Only the random terms each feature's data can estimate (ruling 16): lme4's checks, else the term is left out.
-                var fit = NestedMixedModel.Fit(problems, names, _maxThreads, _request.Settings.Robust, estimableRandomTermsOnly: true);
+                var fit = NestedMixedModel.Fit(problems, names, _maxThreads, _robust, estimableRandomTermsOnly: true);
                 var weights = PartContrasts(first, estimable);
                 var rows = first.VarianceDfRows(tested);
                 for (int i = 0; i < members.Count; i++)
                 {
                     members[i].MixedFit = fit;
                     members[i].Index = i;
-                    var full = FullStructure(members[i].Values!);
+                    var full = _structure ?? FullStructure(members[i].Values!);
                     if (fit.Structure[i] is { } kept && kept != full)
                         Decide(DifferentialDecisionRules.RandomTermsDropped, design.Stratum, members[i].Group, null,
                             fit.TermLeftOutAtWithinLevelDf[i] is int left
@@ -938,28 +967,14 @@ public static class DifferentialAnalysis
             return terms.Count == 0 ? null : string.Join(";", terms);
         }
 
-        /// <summary>
-        /// The outer and inner random terms' names in the formula's words (<see cref="Formula"/>): an isobaric table without
-        /// individuals has the channel's sample and the run within it; otherwise the individual and the sample.
-        /// </summary>
-        private (string Outer, string Inner, bool Individuals) RandomNames()
-        {
-            bool individuals = _request.Samples.Any(s => s.Individual is not null);
-            return _isobaric && !individuals ? ("sample", "run", false) : ("individual", "sample", individuals);
-        }
-
         /// <summary>A structure's random terms, outer first, as <see cref="RandomTerms"/> names them.</summary>
-        private IEnumerable<string> RandomTermNames(RandomStructure structure)
+        private static IEnumerable<string> RandomTermNames(RandomStructure structure) => structure switch
         {
-            var (outer, inner, individuals) = RandomNames();
-            return structure switch
-            {
-                RandomStructure.IndividualAndSample => new[] { outer, inner },
-                RandomStructure.Individual => new[] { outer },
-                RandomStructure.Sample => new[] { _isobaric || individuals ? inner : "sample" },
-                _ => Array.Empty<string>(),
-            };
-        }
+            RandomStructure.IndividualAndSample => new[] { "individual", "sample" },
+            RandomStructure.Individual => new[] { "individual" },
+            RandomStructure.Sample => new[] { "sample" },
+            _ => Array.Empty<string>(),
+        };
 
         /// <summary>The random structure a feature's labels call for before any term is left out (ruling 13).</summary>
         private static RandomStructure FullStructure(FeatureObservations values)
@@ -972,17 +987,13 @@ public static class DifferentialAnalysis
         }
 
         /// <summary>A structure's random terms as the model's formula names them (<see cref="Formula"/>).</summary>
-        private string RandomTerms(RandomStructure structure)
+        private string RandomTerms(RandomStructure structure) => structure switch
         {
-            var (outer, inner, individuals) = RandomNames();
-            return structure switch
-            {
-                RandomStructure.IndividualAndSample => $"(1|{outer}/{inner})",
-                RandomStructure.Individual => $"(1|{outer})",
-                RandomStructure.Sample => _isobaric || individuals ? $"(1|{outer}:{inner})" : "(1|sample)",
-                _ => "no random term",
-            };
-        }
+            RandomStructure.IndividualAndSample => "(1|individual/sample)",
+            RandomStructure.Individual => "(1|individual)",
+            RandomStructure.Sample => !_isobaric && _request.Samples.Any(s => s.Individual is not null) ? "(1|individual:sample)" : "(1|sample)",
+            _ => "no random term",
+        };
 
         private static NestedMixedModelProblem Problem(FeaturePlan plan)
         {
@@ -1024,23 +1035,22 @@ public static class DifferentialAnalysis
             }
             bool mixedModel = model != DifferentialConstants.ModeratedT;
             string formula = Formula(design, mixedModel);
-            if (model == DifferentialConstants.MixedModelReduced)
+            if (model is DifferentialConstants.MixedModelReduced or DifferentialConstants.ProteinSummaryReduced)
                 formula += ", with only the random terms each protein's values can estimate (down to none)";
             _models.Add(new DifferentialModelInfo(design.Stratum, _basis, DifferentialConstants.Method, model, DifferentialConstants.Grain,
-                formula, true, mixedModel ? DifferentialConstants.DfSatterthwaite : DifferentialConstants.DfResidual,
-                mixedModel && _request.Settings.Robust ? DifferentialConstants.RobustRule : null, prior));
+                formula, true, mixedModel && _structure != RandomStructure.None ? DifferentialConstants.DfSatterthwaite : DifferentialConstants.DfResidual,
+                mixedModel && _robust ? DifferentialConstants.RobustRule : null, prior));
             return prior;
         }
 
         private string Formula(AnalysisDesign design, bool mixedModel)
         {
             var terms = design.ColumnTerms.Where(t => t != "intercept").Distinct(StringComparer.Ordinal).ToList();
-            string nuisance = _isobaric ? "ion_in_run" : "peptide";
-            string random = _isobaric
-                ? (_request.Samples.Any(s => s.Individual is not null) ? "(1|individual/sample)" : "(1|sample/run)")
-                : (_request.Samples.Any(s => s.Individual is not null) ? "(1|individual/sample)" : "(1|sample)");
+            string random = _structure is { } structure
+                ? structure == RandomStructure.None ? "" : " + " + RandomTerms(structure)
+                : _request.Samples.Any(s => s.Individual is not null) ? " + (1|individual/sample)" : " + (1|sample)";
             return mixedModel
-                ? $"log2 y ~ {string.Join(" + ", new[] { nuisance }.Concat(terms))} + {random}"
+                ? $"log2 {(_isobaric ? "protein_summary" : "y")} ~ {string.Join(" + ", new[] { _isobaric ? "plex_run" : "peptide" }.Concat(terms))}{random}"
                 : $"log2 y ~ {string.Join(" + ", terms.DefaultIfEmpty("1"))}";
         }
 
@@ -1052,7 +1062,7 @@ public static class DifferentialAnalysis
                 var c = pc.Contrast;
                 string? status = pc.Status, detail = pc.Detail;
                 ModeratedContrast? result = null;
-                bool single = plan.Values?.NuisanceLevels.Count == 1;
+                bool single = plan.Values?.UsableLevels == 1;
                 if (status is null)
                 {
                     result = plan.Moderated?.FirstOrDefault(m => m.Name == c.Id);
@@ -1125,10 +1135,10 @@ public static class DifferentialAnalysis
                     Method = DifferentialConstants.Method,
                     ModelUsed = values is null || values.NuisanceLevels.Count == 0 ? null
                         : single ? DifferentialConstants.ModeratedT
-                        : plan.Reduced ? DifferentialConstants.MixedModelReduced : DifferentialConstants.MixedModel,
+                        : ModelName(plan.Reduced),
                     Robust = values is null || values.NuisanceLevels.Count == 0 ? null
-                        : !single && _request.Settings.Robust && plan.MixedFit?.RobustApplied[f] != false,
-                    RobustFellBack = fitted && !single && _request.Settings.Robust ? plan.MixedFit!.RobustFellBack[f] : null,
+                        : !single && _robust && plan.MixedFit?.RobustApplied[f] != false,
+                    RobustFellBack = fitted && !single && _robust ? plan.MixedFit!.RobustFellBack[f] : null,
                     Normalization = normalization,
                     CovariatesFitted = fitted ? CovariatesFitted(design, plan, c, single) : null,
                     DesignSha256 = designSha256,
@@ -1237,12 +1247,15 @@ public static class DifferentialAnalysis
                 design.NotRun.Select(n => new DifferentialNotRun(n.Label, n.Reason)).ToList());
         }
 
-        private DifferentialNormalizationInfo IsobaricNormalizationInfo(string stratum, IReadOnlyDictionary<string, AnalysisSample> samples)
+        /// <summary>Each sample's shift in each plex run, over both steps: its ions' and its proteins'.</summary>
+        private DifferentialNormalizationInfo IsobaricNormalizationInfo(string stratum, IReadOnlyDictionary<string, AnalysisSample> samples,
+            string setting, IsobaricProteinSummary summary)
         {
             var shifts = _tmtNormalization!.Shifts.Where(s => samples.ContainsKey(s.SampleId) && double.IsFinite(s.Shift))
-                .ToDictionary(s => string.Create(CultureInfo.InvariantCulture, $"{s.SampleId}@plex{s.Plex}.run{s.TechnicalReplicate}"),
-                    s => s.Shift, StringComparer.Ordinal);
-            return new DifferentialNormalizationInfo(stratum, null, _tmtNormalization.Setting, 0, 0, shifts, _tmtNormalization.Warnings);
+                .Select(s => (Key: IsobaricProteinSummary.Key(s.SampleId, IsobaricProteinSummary.Run(s.Plex, s.TechnicalReplicate)), s.Shift))
+                .ToDictionary(s => s.Key, s => s.Shift + summary.Shifts.GetValueOrDefault(s.Key), StringComparer.Ordinal);
+            return new DifferentialNormalizationInfo(stratum, null, setting, summary.ReferenceSetSize, _request.Settings.NormalizationFloor,
+                shifts, _tmtNormalization.Warnings.Concat(summary.Warnings).ToList());
         }
     }
 

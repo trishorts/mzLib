@@ -7,18 +7,19 @@ namespace Quantification.Differential;
 
 /// <summary>
 /// One value a per-protein model fits (STAT1 M5b): its log2 value; its nuisance level (a peptide, a precursor, or a TMT
-/// peptide ion in its plex run) and the peptide it belongs to; the analysis sample it belongs to (the design row, and the
+/// peptide ion in its plex run, or its plex run once the ions are summarized) and the peptide it belongs to; the analysis sample it belongs to (the design row, and the
 /// sample counted by the support rules); and its random-effect labels.
 /// </summary>
 /// <param name="Log2">The normalized log2 value; finite.</param>
 /// <param name="Nuisance">The nuisance level: the peptide's full sequence (label-free), <c>{full sequence}/{charge}</c> (precursor row), or ion and plex run (isobaric).</param>
-/// <param name="Peptide">The full sequence of the level's peptide, which <c>n_peptides</c> counts (M5b ruling 13).</param>
+/// <param name="Peptide">The full sequence of the level's peptide, which <c>n_peptides</c> counts (M5b ruling 13); the group's name in a protein summary.</param>
 /// <param name="SampleId">The <see cref="AnalysisSample.SampleId"/> whose design row the value is fitted on.</param>
 /// <param name="RandomSample">The inner random intercept's level.</param>
 /// <param name="RandomIndividual">The outer random intercept's level; null when the model has only one.</param>
 /// <param name="IsMbr">The value includes a match-between-runs peak.</param>
+/// <param name="Run">The plex run (isobaric); null otherwise.</param>
 internal readonly record struct FeatureValue(double Log2, string Nuisance, string Peptide, string SampleId, string RandomSample,
-    string? RandomIndividual, bool IsMbr);
+    string? RandomIndividual, bool IsMbr, string? Run = null);
 
 /// <summary>
 /// One protein group's values in one stratum (STAT1 M5b rulings 6, 13): only its usable nuisance levels (a peptide or ion
@@ -27,13 +28,20 @@ internal readonly record struct FeatureValue(double Log2, string Nuisance, strin
 /// </summary>
 internal sealed class FeatureObservations
 {
-    internal FeatureObservations(string group, IReadOnlyList<FeatureValue> values, int uniqueLevels)
+    /// <param name="group">The protein group.</param>
+    /// <param name="values">Its values.</param>
+    /// <param name="uniqueLevels">Its unique levels, usable or not.</param>
+    /// <param name="usableLevels">A protein summary's usable ions in plex runs; null counts the values' nuisance levels.</param>
+    /// <param name="peptideCount">A protein summary's peptides; null counts the values' peptides.</param>
+    internal FeatureObservations(string group, IReadOnlyList<FeatureValue> values, int uniqueLevels, int? usableLevels = null,
+        int? peptideCount = null)
     {
         Group = group;
         Values = values;
         UniqueLevels = uniqueLevels;
         NuisanceLevels = values.Select(v => v.Nuisance).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-        PeptideCount = values.Select(v => v.Peptide).Distinct(StringComparer.Ordinal).Count();
+        UsableLevels = usableLevels ?? NuisanceLevels.Count;
+        PeptideCount = peptideCount ?? values.Select(v => v.Peptide).Distinct(StringComparer.Ordinal).Count();
         SampleIds = values.Select(v => v.SampleId).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
     }
 
@@ -45,6 +53,9 @@ internal sealed class FeatureObservations
 
     /// <summary>The usable nuisance levels, ordinal; the first is the reference of the treatment coding.</summary>
     public IReadOnlyList<string> NuisanceLevels { get; }
+
+    /// <summary>The usable peptides (label-free) or ions in plex runs (isobaric): one gets the moderated t-test (ruling 6).</summary>
+    public int UsableLevels { get; }
 
     /// <summary>The distinct peptides (full sequences) behind the usable levels: <c>n_peptides</c> (M5b ruling 13).</summary>
     public int PeptideCount { get; }
@@ -137,7 +148,7 @@ internal static class FeatureObservationBuilder
             var valued = table.SamplesOfPlex(row.Plex)
                 .Where(s => samples.ContainsKey(table.Samples[s]) && !double.IsNaN(table.Log2Intensity(r, s))).ToArray();
             if (valued.Length < minimumSamples) continue;
-            string run = string.Create(CultureInfo.InvariantCulture, $"plex{row.Plex}.run{row.TechnicalReplicate}");
+            string run = IsobaricProteinSummary.Run(row.Plex, row.TechnicalReplicate);
             string level = string.Create(CultureInfo.InvariantCulture, $"{row.Peptide.FullSequence}/{row.Charge}@{run}");
             if (!values.TryGetValue(group, out var list)) values[group] = list = new List<FeatureValue>();
             foreach (int s in valued)
@@ -145,8 +156,8 @@ internal static class FeatureObservationBuilder
                 string id = table.Samples[s];
                 string? animal = samples[id].Individual;
                 list.Add(animal is null
-                    ? new FeatureValue(table.Log2Intensity(r, s), level, row.Peptide.FullSequence, id, id + "@" + run, id, false)
-                    : new FeatureValue(table.Log2Intensity(r, s), level, row.Peptide.FullSequence, id, id, animal, false));
+                    ? new FeatureValue(table.Log2Intensity(r, s), level, row.Peptide.FullSequence, id, id + "@" + run, id, false, run)
+                    : new FeatureValue(table.Log2Intensity(r, s), level, row.Peptide.FullSequence, id, id, animal, false, run));
             }
         }
         return Collect(values, unique);

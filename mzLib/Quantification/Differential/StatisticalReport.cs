@@ -212,7 +212,12 @@ public static class StatisticalReportWriter
             md.Append(".\n");
         }
         md.Append('\n');
-        if (m.Settings.Robust) md.Append("Outlying values were down-weighted (robust weighting on).\n\n");
+        if (m.Models.Any(x => x.ModelUsed is DifferentialConstants.ProteinSummary or DifferentialConstants.ProteinSummaryReduced))
+            md.Append("**Protein summary.** Each protein's ions were summarized to one log2 value per plex run and sample by Tukey's median ")
+                .Append("polish, and the values were tested with a linear model and moderated variances, as MSstatsTMT does (Huang et al., 2020, ")
+                .Append("Mol. Cell. Proteomics 19, 1706; Smyth, 2004, Stat. Appl. Genet. Mol. Biol. 3, 3). Unlike MSstatsTMT's defaults, nothing ")
+                .Append("was imputed, each plex run is a fixed effect, and no reference channel is used. No value was down-weighted.\n\n");
+        else if (m.Settings.Robust) md.Append("Outlying values were down-weighted (robust weighting on).\n\n");
 
         md.Append($"**Tests.** Every comparison is tested two-sided. Each estimate is reported with its standard error, a ")
             .Append($"{Num(m.Settings.CiLevel * 100)}% confidence interval (t-based, on the stated degrees of freedom), its test ")
@@ -244,6 +249,11 @@ public static class StatisticalReportWriter
             "had a value in every one; the differences were measured again on the shifted values until the shifts stopped changing, " +
             "and the shifts were centred to average 0.",
         "none" => "not normalized.",
+        IsobaricNormalization.ChannelThenProteinMedian =>
+            "each channel's median log2 intensity in each plex run was moved to the median of those medians over every plex " +
+            "run (decoy, contaminant and entrapment rows left out; MSstatsTMT's global normalization); then, within each plex run, " +
+            $"each sample's median protein was evened, over the proteins with a value in every sample (at least {Int(n.ReferenceSetSize)} in each run evened; " +
+            $"{Int(n.MinimumReferenceSetSize)} required).",
         "global_channel_median" =>
             "each channel's median log2 intensity in each plex run was moved to the median of those medians over every plex " +
             "run (decoy, contaminant and entrapment rows left out; MSstatsTMT's global normalization).",
