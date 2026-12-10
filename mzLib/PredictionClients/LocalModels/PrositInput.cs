@@ -34,12 +34,16 @@ internal sealed record PrositInput(long[] Tokens, float[] Atoms, float[] Metadat
             var (residue, unimod) = positions[i];
             tokens[i] = i == 0 ? NTerminus : i == positions.Count - 1 ? CTerminus : Residues.IndexOf(residue, StringComparison.Ordinal) + 1;
             if (!unimod.Success) continue;
-            // Like Koina, only a residue's first modification
-            var (gain, loss) = AtomCounts(residue, int.Parse(unimod.Captures[0].Value, CultureInfo.InvariantCulture));
-            for (int e = 0; e < Elements.Length; e++)
+            // Every modification on the residue (Koina reads only the first): each adds its composition, and the attachment group is lost once.
+            // So a TMTpro-labelled GG remnant, K[UNIMOD:2016][UNIMOD:121], is lysine with both.
+            for (int m = 0; m < unimod.Captures.Count; m++)
             {
-                atoms[i * AtomsPerPosition + e] += gain[e];
-                atoms[i * AtomsPerPosition + Elements.Length + e] += loss[e];
+                var (gain, loss) = AtomCounts(residue, int.Parse(unimod.Captures[m].Value, CultureInfo.InvariantCulture));
+                for (int e = 0; e < Elements.Length; e++)
+                {
+                    atoms[i * AtomsPerPosition + e] += gain[e] - (m > 0 ? loss[e] : 0);
+                    if (m == 0) atoms[i * AtomsPerPosition + Elements.Length + e] += loss[e];
+                }
             }
         }
         return new PrositInput(tokens, atoms, MetadataOf(charge, collisionEnergy, hcd), length);

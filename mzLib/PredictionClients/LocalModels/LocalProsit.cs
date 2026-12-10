@@ -2,6 +2,7 @@ using System.ComponentModel;
 using Chemistry;
 using MassSpectrometry;
 using Omics.Fragmentation;
+using Omics.SequenceConversion;
 using PredictionClients.Koina.AbstractClasses;
 using PredictionClients.Koina.SupportedModels.FragmentIntensityModels;
 using PredictionClients.Koina.Util;
@@ -30,7 +31,61 @@ public class LocalProsit : Prosit2025Intensity40PTM
         _over30 = new(() => Load(Path.Combine(weightsFolder, WeightsOver30)));
     }
 
+    /// <summary>
+    /// A ubiquitin remnant labelled with TMT or TMTpro (labelling after digestion labels its free amine) is one modification in mzLib, as
+    /// MetaMorpheus searches it, and two in Koina's notation: the label, then GG, on one lysine. Koina reads only the first, so only here.
+    /// </summary>
+    private static readonly (string Remnant, string Label, string LabelId)[] LabelledRemnants =
+    [
+        ("[Trypsin Digested:TMT18-GG (Ubiquitination Site) on K]", "[Multiplex Label:TMT18 on K]", "[UNIMOD:2016]"),
+        ("[Trypsin Digested:TMT10-GG (Ubiquitination Site) on K]", "[Multiplex Label:TMT10 on K]", "[UNIMOD:737]"),
+    ];
+    private const string Gg = "[UNIMOD:121]";
+
     public override int MaxPeptideLength => PrositNetwork.MaxLength;
+
+    /// <summary>The base cleaning, with each labelled remnant cleaned as its label, then given its GG back in both sequences.</summary>
+    protected override string? TryCleanSequence(string sequence, ISequenceParser? sourceParser, out string? apiSequence, out WarningException? warning)
+    {
+        var remnants = new List<(int Residue, string Remnant, string Label, string LabelId)>();
+        foreach (var (remnant, label, labelId) in LabelledRemnants)
+            for (int at = sequence.IndexOf(remnant, StringComparison.Ordinal); at >= 0; at = sequence.IndexOf(remnant, StringComparison.Ordinal))
+            {
+                remnants.Add((AfterResidue(sequence[..at], int.MaxValue).Count - 1, remnant, label, labelId));
+                sequence = string.Concat(sequence.AsSpan(0, at), label, sequence.AsSpan(at + remnant.Length));
+            }
+        string? cleaned = base.TryCleanSequence(sequence, sourceParser, out apiSequence, out warning);
+        foreach (var r in remnants)
+        {
+            if (cleaned is null || apiSequence is null) break;
+            int api = AfterResidue(apiSequence, r.Residue).At, mz = AfterResidue(cleaned, r.Residue).At;
+            if (api < 0 || mz < 0 || !apiSequence.AsSpan(api).StartsWith(r.LabelId) || !cleaned.AsSpan(mz).StartsWith(r.Label))
+            {
+                string message = $"The ubiquitin remnant on residue {r.Residue + 1} lost its label, so it cannot be predicted as {r.Remnant}.";
+                HandleFailure(ModHandlingMode, message);
+                warning = new WarningException(message);
+                apiSequence = null;
+                return null;
+            }
+            apiSequence = apiSequence.Insert(api + r.LabelId.Length, Gg);
+            cleaned = string.Concat(cleaned.AsSpan(0, mz), r.Remnant, cleaned.AsSpan(mz + r.Label.Length));
+        }
+        return cleaned;
+    }
+
+    /// <summary>Where a residue's letter ends (-1 when there are fewer), and how many residues were seen; modifications in brackets.</summary>
+    private static (int At, int Count) AfterResidue(string sequence, int residue)
+    {
+        int seen = 0;
+        for (int i = 0, depth = 0; i < sequence.Length; i++)
+        {
+            char c = sequence[i];
+            if (c == '[') depth++;
+            else if (c == ']') depth--;
+            else if (depth == 0 && char.IsUpper(c) && seen++ == residue) return (i + 1, seen);
+        }
+        return (-1, seen);
+    }
     public override int NumberOfPredictedFragmentIons => (MaxPeptideLength - 1) * PrositNetwork.IonsPerFragment;
 
     private static PrositNetwork Load(string path)
