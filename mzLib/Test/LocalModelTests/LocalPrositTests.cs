@@ -63,6 +63,26 @@ public class LocalPrositTests
             Is.EqualTo(new float[] { 7, 5, 2, 4, 1, 1, 3, 1, 2, 1, 1, 1 }), "succinyl, H4C4O3, on lysine's H2N, over a baseline of one");
 
     [Test]
+    public void Input_OfTwoModificationsOnOneResidue_GainsBothCompositionsOnItsAttachmentGroupOnce() =>
+        Assert.That(PrositInput.Create("PEK[UNIMOD:2016][UNIMOD:121]R", 2, 30, true).Atoms.Skip(3 * 12).Take(12),
+            Is.EqualTo(new float[] { 34, 20, 7, 6, 1, 1, 3, 1, 2, 1, 1, 1 }), "TMTpro (H25C15N3O3) and GG (H6C4N2O2) on lysine's H2N, which is lost once");
+
+    [Test]
+    public void Predict_ALabelledUbiquitinRemnant_IsTheLabelThenGgOnItsLysine()
+    {
+        // TMTpro labelled after digestion labels the remnant's free amine too: one modification in mzLib, two in Koina's notation
+        const string remnant = "[Trypsin Digested:TMT18-GG (Ubiquitination Site) on K]", label = "[Multiplex Label:TMT18 on K]";
+        string sequence = "[Multiplex Label:TMT18 on X]PEK" + remnant + "AK" + label + "R";
+        var p = Predict(Input(sequence, 3)).Single();
+        var labelOnly = Predict(Input(sequence.Replace(remnant, label), 3)).Single();
+        Assert.That(p.ValidatedFullSequence, Is.EqualTo("[UNIMOD:2016]-PEK[UNIMOD:2016][UNIMOD:121]AK[UNIMOD:2016]R"));
+        Assert.That(p.CleanedFullSequence, Is.EqualTo(sequence));
+        Assert.That(p.FragmentMZs[p.FragmentAnnotations.IndexOf("b3+1")] - labelOnly.FragmentMZs[labelOnly.FragmentAnnotations.IndexOf("b3+1")],
+            Is.EqualTo(114.042927).Within(1e-4), "the GG on the fragments");
+        Assert.That(p.FragmentIntensities, Is.Not.EqualTo(labelOnly.FragmentIntensities), "and in the network's input");
+    }
+
+    [Test]
     public void Predict_GivesEachIonItsMz()
     {
         var p = Predict(Input(TmtPhospho)).Single();
