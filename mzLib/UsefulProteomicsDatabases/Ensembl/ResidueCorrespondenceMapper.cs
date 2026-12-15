@@ -131,6 +131,14 @@ namespace UsefulProteomicsDatabases.Ensembl
             }
         }
 
+        /// <summary>What the rows rest on, for the provenance a written table carries.</summary>
+        internal OrthologySnapshot Snapshot => _snapshot;
+
+        internal ComparaGeneTreeAlignment Alignment => _alignment;
+
+        /// <summary>The proteomes, in ordinal order of species.</summary>
+        internal IEnumerable<CorrespondenceProteome> Proteomes => _proteomes.Values.OrderBy(p => p.Species, StringComparer.Ordinal);
+
         /// <summary>Compara's homology types that are followed, in ordinal order.</summary>
         public IReadOnlyList<string> RelationshipTypes { get; }
 

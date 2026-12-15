@@ -4,8 +4,12 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using Omics.BioPolymer;
+using Parquet;
 using Proteomics;
 using UsefulProteomicsDatabases;
 using UsefulProteomicsDatabases.Ensembl;
@@ -419,6 +423,186 @@ namespace Test.FileReadingTests
             Assert.That(Enum.GetValues<ResidueEdgeKind>().Select(ResidueCorrespondence.EdgeKindName), Is.EqualTo(new[] { "homolog", "isoform", "variant" }));
             Assert.Throws<ArgumentOutOfRangeException>(() => ResidueCorrespondence.OutcomeName((ResidueCorrespondenceOutcome)99));
             Assert.Throws<ArgumentOutOfRangeException>(() => ResidueCorrespondence.EdgeKindName((ResidueEdgeKind)99));
+        }
+
+        // ---- the written table ----
+
+        private const string ToMouse = "rows/homo_sapiens__mus_musculus.parquet";
+
+        /// <summary>Every cell of a written table as text, one array per row; a null cell is null.</summary>
+        private static async Task<(List<string[]> Rows, int RowGroups)> Read(string path)
+        {
+            await using var reader = await ParquetReader.CreateAsync(path);
+            var fields = reader.Schema.GetDataFields();
+            var rows = new List<string[]>();
+            for (int g = 0; g < reader.RowGroupCount; g++)
+            {
+                using var group = reader.OpenRowGroupReader(g);
+                int n = (int)group.RowCount, first = rows.Count;
+                rows.AddRange(Enumerable.Range(0, n).Select(_ => new string[fields.Length]));
+                for (int f = 0; f < fields.Length; f++)
+                {
+                    string[] cells = new string[n];
+                    if (fields[f].ClrType == typeof(int))
+                    {
+                        var numbers = new int?[n];
+                        await group.ReadAsync<int>(fields[f], numbers.AsMemory());
+                        cells = numbers.Select(v => v?.ToString()).ToArray();
+                    }
+                    else
+                    {
+                        await group.ReadAsync(fields[f], cells.AsMemory());
+                    }
+                    for (int r = 0; r < n; r++) rows[first + r][f] = cells[r];
+                }
+            }
+            return (rows, reader.RowGroupCount);
+        }
+
+        private static string Cell(string[] row, string column) => row[ResidueCorrespondenceWriter.Columns("rows").ToList().IndexOf(column)];
+
+        [Test]
+        public async Task Write_IsEveryRowTheMapperGives_InOrder_AcrossRowGroups()
+        {
+            var human = HumanProteome();
+            var mapper = Mapper(human);
+            string dir = Path.Combine(_dir, "table");
+            var written = await ResidueCorrespondenceWriter.WriteAsync(mapper, dir, rowsPerGroup: 50);
+            var (rows, groups) = await Read(Path.Combine(dir, ToMouse));
+
+            var expected = human.Proteins.Where(p => !p.IsVariant).SelectMany(p => Enumerable.Range(1, p.Sequence.Length).SelectMany(i => mapper.Map(p, i)))
+                .Where(r => r.TargetSpecies == Mouse).ToList();
+            Assert.That(groups, Is.EqualTo((expected.Count + 49) / 50).And.GreaterThan(1));
+            Assert.That(rows.Select(r => string.Join("|", r.Take(23).Select(c => c ?? "null"))), Is.EqualTo(expected.Select(r => string.Join("|", new object[]
+            {
+                r.Species, r.Accession, r.SequenceSha256, r.Position, r.Residue, r.Window, ResidueCorrespondence.EdgeKindName(r.EdgeKind),
+                r.TargetSpecies, r.TargetAccession, r.TargetSequenceSha256, r.TargetPosition, r.TargetResidue, ResidueCorrespondence.OutcomeName(r.Outcome),
+                r.ResolutionOutcome is { } o ? GeneResolutionTsv.OutcomeName(o) : null, r.PairStatus is { } s ? OrthologySnapshot.StatusName(s) : null,
+                r.GeneId, r.TargetGeneId, r.HomologyId, r.RelationshipType, r.EnsemblProtein, r.EnsemblPosition, r.TargetEnsemblProtein, r.TargetEnsemblPosition
+            }.Select(v => v?.ToString() ?? "null")))));
+            Assert.That(written.Files.Single(f => f.Path == ToMouse).Rows, Is.EqualTo(expected.Count));
+            Assert.That(expected.Select(r => r.Outcome).Distinct().Count(), Is.GreaterThanOrEqualTo(8), "the fixture writes most of the outcomes");
+        }
+
+        [Test]
+        public async Task Write_ProvenanceSaysWhatEachRowRestsOn()
+        {
+            string dir = Path.Combine(_dir, "table");
+            var mapper = Mapper();
+            await ResidueCorrespondenceWriter.WriteAsync(mapper, dir);
+
+            var homolog = (await Read(Path.Combine(dir, ToMouse))).Rows[0];
+            Assert.That(new[] { "orthology_snapshot_id", "msa_sha256", "aligner", "gene_set_sha256", "target_gene_set_sha256" }.Select(c => Cell(homolog, c)),
+                Is.EqualTo(new[] { OrthologySnapshotWriter.SnapshotId(_snapshot), _alignment.SourceSha256, mapper.WithinGeneMethod, _sets[Human].SourceSha256, _sets[Mouse].SourceSha256 }));
+            var isoform = (await Read(Path.Combine(dir, "rows/homo_sapiens__homo_sapiens.parquet"))).Rows;
+            Assert.That(isoform.Select(r => (Cell(r, "edge_kind"), Cell(r, "accession"), Cell(r, "orthology_snapshot_id"), Cell(r, "aligner"))),
+                Is.All.EqualTo(("isoform", "P11111-2", (string)null, mapper.WithinGeneMethod)), "an isoform row follows no homology");
+        }
+
+        [Test]
+        public async Task Write_LayoutManifestAndWhichDatabasesHoldEachProtein()
+        {
+            string dir = Path.Combine(_dir, "table");
+            var human = HumanProteome(Database("first", Canonical), Database("second", Canonical, Isoform));
+            var written = await ResidueCorrespondenceWriter.WriteAsync(Mapper(human), dir);
+
+            Assert.That(written.Files.Select(f => f.Path), Is.EqualTo(new[]
+            {
+                "proteins/homo_sapiens.parquet", "proteins/mus_musculus.parquet", "proteins/rattus_norvegicus.parquet",
+                "rows/homo_sapiens__homo_sapiens.parquet", "rows/homo_sapiens__mus_musculus.parquet", "rows/homo_sapiens__rattus_norvegicus.parquet",
+                "rows/mus_musculus__homo_sapiens.parquet", "rows/mus_musculus__rattus_norvegicus.parquet",
+                "rows/rattus_norvegicus__homo_sapiens.parquet", "rows/rattus_norvegicus__mus_musculus.parquet",
+            }));
+            foreach (var f in written.Files)
+            {
+                byte[] bytes = File.ReadAllBytes(Path.Combine(dir, f.Path));
+                Assert.That((f.Bytes, f.Sha256), Is.EqualTo(((long)bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant())), f.Path);
+            }
+            Assert.That((await Read(Path.Combine(dir, "proteins/homo_sapiens.parquet"))).Rows.Select(r => (r[0], r[1])), Is.EqualTo(new[]
+            {
+                ("first", "P11111"), ("second", "P11111"), ("second", "P11111-2")
+            }), "one set of rows, and every database that holds the sequence");
+
+            string json = File.ReadAllText(Path.Combine(dir, "manifest.json"));
+            Assert.That(json, Does.Not.Contain("\r"));
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            Assert.That(root.GetProperty("format").GetString(), Is.EqualTo("ensembl-residue-correspondence"));
+            Assert.That(root.GetProperty("table_id").GetString(), Is.EqualTo(written.TableId));
+            Assert.That(root.GetProperty("residues").GetString(), Is.EqualTo("every residue of every entry"));
+            Assert.That(root.GetProperty("orthology_snapshot_id").GetString(), Is.EqualTo(OrthologySnapshotWriter.SnapshotId(_snapshot)));
+            Assert.That(root.GetProperty("proteomes")[0].GetProperty("search_database_sha256").EnumerateArray().Select(e => e.GetString()), Is.EqualTo(new[] { "first", "second" }));
+            Assert.That(root.GetProperty("files").GetArrayLength(), Is.EqualTo(written.Files.Count));
+        }
+
+        [Test]
+        public async Task Write_OnlyTheSitesGiven_OnEverySequenceUnderTheAccession()
+        {
+            var human = HumanProteome(
+                Database("a", Entry("P11111", "GGG" + H1P, H1, new SequenceVariation(14, "S", "N", "")).GetVariantBioPolymers().ToArray()),
+                Database("b", Entry("P11111", H1P, H1)));
+            string dir = Path.Combine(_dir, "sites");
+            var written = await ResidueCorrespondenceWriter.WriteAsync(Mapper(human), dir, new[]
+            {
+                new ResidueSite(Human, "P11111", 14, 'S'), new ResidueSite(Human, "P11111", 14, 'S'), new ResidueSite(Human, "P11111_S14N", 14)
+            });
+
+            var toMouse = (await Read(Path.Combine(dir, ToMouse))).Rows;
+            Assert.That(toMouse.Select(r => (Cell(r, "accession"), Cell(r, "outcome"))).Distinct(), Is.EquivalentTo(new[]
+            {
+                ("P11111", "substituted"), ("P11111", "target_gene_not_in_database"), ("P11111", "residue_mismatch"), ("P11111_S14N", "not_on_ensembl_protein"),
+            }), "position 14 is S on one sequence of P11111 and E on the other");
+            Assert.That(toMouse.Count(r => Cell(r, "outcome") == "residue_mismatch"), Is.EqualTo(1), "a site given twice is written once");
+            var variant = (await Read(Path.Combine(dir, "rows/homo_sapiens__homo_sapiens.parquet"))).Rows.Single();
+            Assert.That((Cell(variant, "edge_kind"), Cell(variant, "target_accession"), Cell(variant, "target_position"), Cell(variant, "aligner")),
+                Is.EqualTo(("variant", "P11111", "14", (string)null)), "a variant's positions are known, so nothing was aligned");
+            Assert.That(File.ReadAllText(Path.Combine(dir, "manifest.json")), Does.Contain("\"residues\": \"3 sites, sha256 "));
+            Assert.That(written.Files.Any(f => f.Path.StartsWith("rows/mus_musculus")), Is.False);
+
+            var whole = await ResidueCorrespondenceWriter.WriteAsync(Mapper(human), Path.Combine(_dir, "whole"));
+            Assert.That(whole.TableId, Is.Not.EqualTo(written.TableId));
+            Assert.That((await Read(Path.Combine(_dir, "whole", ToMouse))).Rows.Select(r => Cell(r, "accession")).Distinct(), Is.EqualTo(new[] { "P11111" }),
+                "every residue of every entry leaves variant proteoforms out");
+        }
+
+        [Test]
+        public void Write_ASiteNoDatabaseHolds_IsRefusedBeforeAnythingIsWritten()
+        {
+            string dir = Path.Combine(_dir, "sites");
+            string Refusal(ResidueSite site) => Assert.ThrowsAsync<ArgumentException>(() => ResidueCorrespondenceWriter.WriteAsync(Mapper(), dir, new[] { site })).Message;
+
+            Assert.That(Refusal(new ResidueSite(Human, "P00000", 1)), Does.Contain("No homo_sapiens search database holds P00000"));
+            Assert.That(Refusal(new ResidueSite("danio_rerio", "P11111", 1)), Does.Contain("'danio_rerio' has no proteome here"));
+            Assert.That(Directory.Exists(dir), Is.False);
+        }
+
+        [Test]
+        public async Task Write_TheSameInputsGiveTheSameBytes_AndADirectoryIsNeverReused()
+        {
+            var first = await ResidueCorrespondenceWriter.WriteAsync(Mapper(), Path.Combine(_dir, "a"));
+            var second = await ResidueCorrespondenceWriter.WriteAsync(Mapper(), Path.Combine(_dir, "b"));
+            var otherRun = await ResidueCorrespondenceWriter.WriteAsync(Mapper(minimumRun: 6), Path.Combine(_dir, "c"));
+
+            Assert.That(second.TableId, Is.EqualTo(first.TableId));
+            Assert.That(second.Files, Is.EqualTo(first.Files));
+            Assert.That(File.ReadAllBytes(Path.Combine(_dir, "b", "manifest.json")), Is.EqualTo(File.ReadAllBytes(Path.Combine(_dir, "a", "manifest.json"))));
+            Assert.That(otherRun.TableId, Is.Not.EqualTo(first.TableId), "another method is another table");
+            Assert.ThrowsAsync<IOException>(() => ResidueCorrespondenceWriter.WriteAsync(Mapper(), Path.Combine(_dir, "a")));
+        }
+
+        [Test]
+        public void Columns_AreTheContract()
+        {
+            Assert.That(ResidueCorrespondenceWriter.Columns("rows"), Is.EqualTo(new[]
+            {
+                "species", "accession", "sequence_sha256", "position", "residue", "window", "edge_kind",
+                "target_species", "target_accession", "target_sequence_sha256", "target_position", "target_residue",
+                "outcome", "resolution_outcome", "pair_status", "gene_id", "target_gene_id", "homology_id", "relationship_type",
+                "ensembl_protein", "ensembl_position", "target_ensembl_protein", "target_ensembl_position",
+                "orthology_snapshot_id", "msa_sha256", "aligner", "gene_set_sha256", "target_gene_set_sha256"
+            }));
+            Assert.That(ResidueCorrespondenceWriter.Columns("proteins"), Is.EqualTo(new[] { "search_database_sha256", "accession", "sequence_sha256" }));
+            Assert.Throws<ArgumentOutOfRangeException>(() => ResidueCorrespondenceWriter.Columns("sites"));
         }
     }
 }

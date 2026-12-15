@@ -69,10 +69,12 @@ namespace UsefulProteomicsDatabases.Ensembl
         private readonly Dictionary<string, List<CorrespondenceProtein>> _byAccession = new(StringComparer.Ordinal);
         private readonly Dictionary<string, List<CorrespondenceProtein>> _entriesByGene = new(StringComparer.Ordinal);
 
-        private CorrespondenceProteome(string species, EnsemblGeneSet geneSet, IReadOnlyList<CorrespondenceProtein> proteins)
+        private CorrespondenceProteome(string species, EnsemblGeneResolver resolver, IReadOnlyList<string> databases,
+            IReadOnlyList<CorrespondenceProtein> proteins)
         {
             Species = species;
-            GeneSet = geneSet;
+            Resolver = resolver;
+            SearchDatabaseSha256s = databases;
             Proteins = proteins;
             foreach (var protein in proteins)
             {
@@ -91,7 +93,13 @@ namespace UsefulProteomicsDatabases.Ensembl
         public string Species { get; }
 
         /// <summary>The gene set the proteins' genes were counted against.</summary>
-        public EnsemblGeneSet GeneSet { get; }
+        public EnsemblGeneSet GeneSet => Resolver.GeneSet;
+
+        /// <summary>The search databases the proteins were read from, in the order they were given.</summary>
+        public IReadOnlyList<string> SearchDatabaseSha256s { get; }
+
+        /// <summary>What resolved the proteins to genes, for the provenance a written table carries.</summary>
+        internal EnsemblGeneResolver Resolver { get; }
 
         /// <summary>Every protein, in ordinal order of accession and then of sequence sha256.</summary>
         public IReadOnlyList<CorrespondenceProtein> Proteins { get; }
@@ -126,14 +134,15 @@ namespace UsefulProteomicsDatabases.Ensembl
             }
 
             var merged = new Dictionary<(string Accession, string Sequence), Merged>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var seen = new List<string>();
             foreach (var (sha256, proteins) in databases)
             {
                 ArgumentException.ThrowIfNullOrEmpty(sha256, nameof(databases));
-                if (!seen.Add(sha256))
+                if (seen.Contains(sha256))
                 {
                     throw new ArgumentException($"The search database {sha256} was given twice.", nameof(databases));
                 }
+                seen.Add(sha256);
                 foreach (var protein in proteins)
                 {
                     if (protein.IsDecoy)
@@ -149,7 +158,7 @@ namespace UsefulProteomicsDatabases.Ensembl
                 }
             }
 
-            return new CorrespondenceProteome(species, resolver.GeneSet, merged.Values
+            return new CorrespondenceProteome(species, resolver, seen, merged.Values
                 .Select(m => m.ToProtein(species))
                 .OrderBy(p => p.Accession, StringComparer.Ordinal).ThenBy(p => p.SequenceSha256, StringComparer.Ordinal)
                 .ToList());

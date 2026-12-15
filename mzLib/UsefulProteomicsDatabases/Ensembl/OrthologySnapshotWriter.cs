@@ -189,10 +189,10 @@ namespace UsefulProteomicsDatabases.Ensembl
             return Describe(directory, relative, rows);
         }
 
-        private static Task Strings(ParquetRowGroupWriter rg, ParquetSchema schema, int column, IEnumerable<string> values) =>
+        internal static Task Strings(ParquetRowGroupWriter rg, ParquetSchema schema, int column, IEnumerable<string> values) =>
             rg.WriteAsync(schema.GetDataFields()[column], values.ToList());
 
-        private static Task Values<T>(ParquetRowGroupWriter rg, ParquetSchema schema, int column, IEnumerable<T?> values,
+        internal static Task Values<T>(ParquetRowGroupWriter rg, ParquetSchema schema, int column, IEnumerable<T?> values,
             CancellationToken cancellationToken) where T : struct =>
             rg.WriteAsync<T>(schema.GetDataFields()[column], new ReadOnlyMemory<T?>(values.ToArray()), null, null, cancellationToken);
 
@@ -202,10 +202,10 @@ namespace UsefulProteomicsDatabases.Ensembl
             return Describe(directory, relative, null);
         }
 
-        private static SnapshotFile Describe(string directory, string relative, long? rows)
+        internal static SnapshotFile Describe(string directory, string relative, long? rows)
         {
-            byte[] bytes = File.ReadAllBytes(Path.Combine(directory, relative));
-            return new SnapshotFile(relative, rows, bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+            using var file = File.OpenRead(Path.Combine(directory, relative));
+            return new SnapshotFile(relative, rows, file.Length, Convert.ToHexString(SHA256.HashData(file)).ToLowerInvariant());
         }
 
         private static void WriteManifest(string directory, OrthologySnapshot snapshot, string id, IReadOnlyList<SnapshotFile> files)
