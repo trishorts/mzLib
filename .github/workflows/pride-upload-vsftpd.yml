@@ -32,13 +32,14 @@ jobs:
         sudo cp cert.pem key.pem /etc/ssl/private/
         PASS=$(openssl rand -hex 12); echo "::add-mask::$PASS"; echo "DROP_PASSWORD=$PASS" >> "$GITHUB_ENV"
         sudo useradd -m -d /srv/drop -s /bin/bash drop && echo "drop:$PASS" | sudo chpasswd
-        sudo mkdir -p /srv/drop/ticket-1 && sudo chown -R drop:drop /srv/drop
+        sudo mkdir -p /srv/drop/ticket-1 && sudo chown -R drop:drop /srv/drop && sudo chmod -R 755 /srv/drop  # so the harness can compare the files
         sudo tee /etc/vsftpd.conf > /dev/null <<'CONF'
         listen=YES
         listen_ipv6=NO
         anonymous_enable=NO
         local_enable=YES
         write_enable=YES
+        local_umask=022
         chroot_local_user=YES
         allow_writeable_chroot=YES
         pam_service_name=vsftpd
