@@ -1,0 +1,73 @@
+name: PRIDE upload against vsftpd
+
+# Scratch workflow on the trishorts fork, not for merge. PRIDE's submission server answers like vsftpd. This runs the
+# uploader of feature/pride-deposit-uploader, with its real certificate check, against a vsftpd inside this runner whose
+# settings are vsftpd's own defaults where they matter (require_ssl_reuse=YES, TLS 1.2). No connection leaves the runner.
+on:
+  push:
+    branches: [ scratch/pride-upload-vsftpd ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v4
+      with: { path: scratch }
+    - uses: actions/checkout@v4
+      with: { ref: feature/pride-deposit-uploader, path: code }
+    - uses: actions/setup-dotnet@v4
+      with: { dotnet-version: 10.0.x }
+
+    - name: vsftpd, with a certificate this machine trusts
+      run: |
+        sudo apt-get update -q && sudo apt-get install -yq vsftpd
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout key.pem -out cert.pem -subj /CN=localhost \
+          -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:TRUE
+        sudo cp cert.pem /usr/local/share/ca-certificates/testdrop.crt && sudo update-ca-certificates
+        sudo cp cert.pem key.pem /etc/ssl/private/
+        PASS=$(openssl rand -hex 12); echo "::add-mask::$PASS"; echo "DROP_PASSWORD=$PASS" >> "$GITHUB_ENV"
+        sudo useradd -m -d /srv/drop -s /bin/bash drop && echo "drop:$PASS" | sudo chpasswd
+        sudo mkdir -p /srv/drop/ticket-1 && sudo chown -R drop:drop /srv/drop
+        sudo tee /etc/vsftpd.conf > /dev/null <<'CONF'
+        listen=YES
+        listen_ipv6=NO
+        anonymous_enable=NO
+        local_enable=YES
+        write_enable=YES
+        chroot_local_user=YES
+        allow_writeable_chroot=YES
+        pam_service_name=vsftpd
+        ssl_enable=YES
+        force_local_logins_ssl=YES
+        force_local_data_ssl=YES
+        require_ssl_reuse=YES
+        rsa_cert_file=/etc/ssl/private/cert.pem
+        rsa_private_key_file=/etc/ssl/private/key.pem
+        pasv_min_port=30000
+        pasv_max_port=30100
+        xferlog_enable=YES
+        log_ftp_protocol=YES
+        debug_ssl=YES
+        vsftpd_log_file=/var/log/vsftpd.log
+        CONF
+        sudo systemctl restart vsftpd; sleep 1; vsftpd -version 2>&1 || true; systemctl is-active vsftpd
+
+    - name: Control, a client that does not reuse the session is refused
+      run: |
+        head -c 100000 /dev/urandom > x.bin
+        curl -sv --ssl-reqd --no-sessionid -T x.bin "ftp://drop:$DROP_PASSWORD@localhost/ticket-1/x.bin" 2>&1 | grep -E "< [0-9]{3}|reuse" | tail -5 || true
+        sudo rm -f /srv/drop/ticket-1/x.bin
+
+    - name: The uploader
+      run: dotnet run --project scratch/harness -c Release -- /srv/drop/ticket-1
+
+    - name: The server's own record
+      if: always()
+      run: |
+        sudo ls -l /srv/drop/ticket-1 || true
+        sudo grep -vE "PASS" /var/log/vsftpd.log | grep -E "reuse|SSL|STOR|REST|226|4[0-9][0-9] |5[0-9][0-9] " | sed -E 's/^.*\] //' | sort | uniq -c | sort -rn | head -60
