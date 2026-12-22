@@ -67,6 +67,10 @@ namespace Test.FileReadingTests.ReadersInfrastructure
             yield return new TestCaseData(@"FileReadingTests\TestData\SiteOccupancy\Example_AllSiteOccupancy.tsv", SupportedFileType.SiteOccupancyTsv);
             yield return new TestCaseData(@"FileReadingTests\ExternalFileTypes\MaxQuant\MaxQuant2.1.0.0_PXD064681_msms.txt", SupportedFileType.MaxQuantMsms);
             yield return new TestCaseData(@"FileReadingTests\ExternalFileTypes\MaxQuant\MaxQuant2.1.0.0_PXD064681_evidence.txt", SupportedFileType.MaxQuantEvidence);
+            yield return new TestCaseData(@"FileReadingTests\ExternalFileTypes\MaxQuant\MaxQuant2.1.0.0_PXD064681_proteinGroups.txt", SupportedFileType.MaxQuantProteinGroups);
+            yield return new TestCaseData(@"FileReadingTests\ExternalFileTypes\MaxQuant\MaxQuant2.1.0.0_PXD064681_peptides.txt", SupportedFileType.MaxQuantPeptides);
+            yield return new TestCaseData(@"FileReadingTests\ExternalFileTypes\MaxQuant\MaxQuant2.1.0.0_PXD064681_modificationSpecificPeptides.txt", SupportedFileType.MaxQuantModificationSpecificPeptides);
+            yield return new TestCaseData(@"FileReadingTests\ExternalFileTypes\MaxQuant\MaxQuant2.1.0.0_PXD064681_Oxidation (M)Sites.txt", SupportedFileType.MaxQuantSites);
             yield return new TestCaseData(@"FileReadingTests\ExternalFileTypes\Spectronaut19_PG_Report.tsv", SupportedFileType.SpectronautProteinGroupReport);
             yield return new TestCaseData(@"FileReadingTests\ExternalFileTypes\SpectronautPrecursor_pep_Report.tsv", SupportedFileType.SpectronautPrecursorReport);
             yield return new TestCaseData(@"FileReadingTests\ExternalFileTypes\Spectronaut_TRICReport.tsv", SupportedFileType.SpectronautTricReport);

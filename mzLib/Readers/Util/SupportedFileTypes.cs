@@ -58,7 +58,11 @@ namespace Readers
         SpectronautPtmSiteReport,
         SpectronautConditionSetup,
         MaxQuantMsms,
-        MaxQuantEvidence
+        MaxQuantEvidence,
+        MaxQuantProteinGroups,
+        MaxQuantPeptides,
+        MaxQuantModificationSpecificPeptides,
+        MaxQuantSites
     }
 
     public static class SupportedFileTypeExtensions
@@ -142,6 +146,11 @@ namespace Readers
                 // MaxQuant's own names, but authors rename tables in deposits, so they are recognized by the header
                 SupportedFileType.MaxQuantMsms => "msms.txt",
                 SupportedFileType.MaxQuantEvidence => "evidence.txt",
+                SupportedFileType.MaxQuantProteinGroups => "proteinGroups.txt",
+                SupportedFileType.MaxQuantPeptides => "peptides.txt",
+                SupportedFileType.MaxQuantModificationSpecificPeptides => "modificationSpecificPeptides.txt",
+                // the modification's name comes first: Phospho (STY)Sites.txt
+                SupportedFileType.MaxQuantSites => "Sites.txt",
                 // Spectronaut writes several report grains under the same "_Report.tsv" name (and as tab-text .xls or,
                 // from Spectronaut 10, comma .csv), so like DIA-NN's these are conventional names only: the grain is
                 // recognized by the header, never by the name. The TRIC, PTM site and condition setup names are
@@ -332,6 +341,10 @@ namespace Readers
                         {
                             case MaxQuantTable.Msms: return SupportedFileType.MaxQuantMsms;
                             case MaxQuantTable.Evidence: return SupportedFileType.MaxQuantEvidence;
+                            case MaxQuantTable.ProteinGroups: return SupportedFileType.MaxQuantProteinGroups;
+                            case MaxQuantTable.Peptides: return SupportedFileType.MaxQuantPeptides;
+                            case MaxQuantTable.ModificationSpecificPeptides: return SupportedFileType.MaxQuantModificationSpecificPeptides;
+                            case MaxQuantTable.Sites: return SupportedFileType.MaxQuantSites;
                         }
                     }
                     if (filePath.EndsWith(SupportedFileType.CruxResult.GetFileExtension(), StringComparison.InvariantCultureIgnoreCase))
@@ -439,6 +452,10 @@ namespace Readers
                 SupportedFileType.MzTabGz => typeof(MzTabFile),
                 SupportedFileType.MaxQuantMsms => typeof(MaxQuantMsmsFile),
                 SupportedFileType.MaxQuantEvidence => typeof(MaxQuantEvidenceFile),
+                SupportedFileType.MaxQuantProteinGroups => typeof(MaxQuantProteinGroupsFile),
+                SupportedFileType.MaxQuantPeptides => typeof(MaxQuantPeptidesFile),
+                SupportedFileType.MaxQuantModificationSpecificPeptides => typeof(MaxQuantModificationSpecificPeptidesFile),
+                SupportedFileType.MaxQuantSites => typeof(MaxQuantSitesFile),
                 SupportedFileType.SpectronautProteinGroupReport => typeof(SpectronautProteinGroupReportFile),
                 SupportedFileType.SpectronautPrecursorReport => typeof(SpectronautPrecursorReportFile),
                 SupportedFileType.SpectronautTricReport => typeof(SpectronautTricReportFile),

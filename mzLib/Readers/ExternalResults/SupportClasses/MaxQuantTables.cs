@@ -12,6 +12,10 @@ namespace Readers
         None,
         Msms,
         Evidence,
+        ProteinGroups,
+        Peptides,
+        ModificationSpecificPeptides,
+        Sites,
     }
 
     /// <summary>
@@ -66,6 +70,17 @@ namespace Readers
             if (header.Contains("raw file") && header.Contains("modified sequence") && header.Contains("ms/ms ids")
                 && header.Contains("leading razor protein") && !header.Contains("scan number"))
                 return MaxQuantTable.Evidence;
+            if (header.Contains("protein ids") && header.Contains("majority protein ids") && header.Contains("peptide ids"))
+                return MaxQuantTable.ProteinGroups;
+            if (header.Contains("localization prob") && header.Contains("amino acid") && header.Contains("position")
+                && header.Contains("sequence window"))
+                return MaxQuantTable.Sites;
+            if (header.Contains("sequence") && header.Contains("modifications") && header.Contains("peptide id")
+                && header.Contains("evidence ids"))
+                return MaxQuantTable.ModificationSpecificPeptides;
+            if (header.Contains("sequence") && header.Contains("leading razor protein") && header.Contains("evidence ids")
+                && !header.Contains("modified sequence"))
+                return MaxQuantTable.Peptides;
             return MaxQuantTable.None;
         }
 
@@ -73,6 +88,10 @@ namespace Readers
         {
             MaxQuantTable.Msms => "MaxQuant msms.txt",
             MaxQuantTable.Evidence => "MaxQuant evidence.txt",
+            MaxQuantTable.ProteinGroups => "MaxQuant proteinGroups.txt",
+            MaxQuantTable.Peptides => "MaxQuant peptides.txt",
+            MaxQuantTable.ModificationSpecificPeptides => "MaxQuant modificationSpecificPeptides.txt",
+            MaxQuantTable.Sites => "MaxQuant Sites table",
             _ => "file no MaxQuant reader recognizes",
         };
 
@@ -140,6 +159,71 @@ namespace Readers
         /// <c>Infinity</c> in ratio columns. A cell with a digit that does not parse is an error, not a missing value.
         /// </summary>
         internal static bool HoldsNoNumber(string? text) => string.IsNullOrWhiteSpace(text) || !text.Any(char.IsAsciiDigit);
+
+        /// <summary>
+        /// The rows of a MaxQuant table whose columns depend on the run (one per experiment, label or multiplicity), as
+        /// records built from the header and each row's cells. MaxQuant never quotes a cell, so a row is split on tabs.
+        /// The failure contract is <see cref="Enumerate{T}"/>'s.
+        /// </summary>
+        internal static IEnumerable<T> EnumerateRows<T>(string filePath, MaxQuantTable expected, Func<MaxQuantColumns, string[], T> create)
+        {
+            string what = Describe(expected);
+            if (!File.Exists(filePath))
+                throw new FileNotFoundException($"{what} not found: '{filePath}'", filePath);
+
+            return Rows();
+
+            IEnumerable<T> Rows()
+            {
+                StreamReader? reader = null;
+                MaxQuantColumns columns;
+                try
+                {
+                    reader = new StreamReader(new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+                    string headerLine = reader.ReadLine() ?? "";
+                    if (headerLine.Length == 0)
+                        throw new MzLibException($"{what} '{filePath}' is empty.");
+                    columns = new MaxQuantColumns(headerLine.Split('\t'));
+                    var table = Sniff(columns.Names);
+                    if (table != expected)
+                        throw new MzLibException($"'{filePath}' is not a {what}: its header is that of a {Describe(table)}.");
+                }
+                catch (Exception e)
+                {
+                    // A refused file is not left open
+                    reader?.Dispose();
+                    if (e is MzLibException)
+                        throw;
+                    throw new MzLibException($"Could not read {what} '{filePath}': {e.Message}", e);
+                }
+
+                using (reader)
+                {
+                    int lineNumber = 1;
+                    while (true)
+                    {
+                        string? line;
+                        T record;
+                        try
+                        {
+                            line = reader.ReadLine();
+                            lineNumber++;
+                            if (line is null)
+                                yield break;
+                            if (line.Length == 0)
+                                continue;
+                            record = create(columns, line.Split('\t'));
+                        }
+                        catch (Exception e) when (e is not MzLibException)
+                        {
+                            throw new MzLibException($"Could not read {what} '{filePath}', line {lineNumber}: {e.Message}", e);
+                        }
+
+                        yield return record;
+                    }
+                }
+            }
+        }
 
         /// <summary>A <c>;</c>-list cell's entries, trimmed, empty ones dropped.</summary>
         internal static IReadOnlyList<string> SplitList(string? cell) =>
