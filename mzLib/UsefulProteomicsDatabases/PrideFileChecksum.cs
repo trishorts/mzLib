@@ -33,5 +33,8 @@ namespace UsefulProteomicsDatabases
 
         /// <summary>The file's exact size in bytes: the length a download of it comes to.</summary>
         public long SizeBytes { get; }
+
+        /// <summary>What recorded the size, for a message that says a download does not match it.</summary>
+        internal string Source { get; init; } = "PRIDE's checksum list";
     }
 }

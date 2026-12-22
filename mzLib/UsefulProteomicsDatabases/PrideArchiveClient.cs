@@ -117,6 +117,9 @@ namespace UsefulProteomicsDatabases
         /// </summary>
         internal int MaxRetries { get => _engine.MaxRetries; init => _engine.MaxRetries = value; }
 
+        /// <summary>The engine every request goes through, for <see cref="PrideReviewerClient"/> to share.</summary>
+        internal DownloadEngine Engine => _engine;
+
         /// <summary>Waits out a backoff. Tests replace it to record the schedule instead of sleeping through it.</summary>
         internal Func<TimeSpan, CancellationToken, Task> RetryDelay { get => _engine.RetryDelay; init => _engine.RetryDelay = value; }
 
@@ -864,10 +867,20 @@ namespace UsefulProteomicsDatabases
             return DownloadFileCoreAsync(file, destinationDirectory, expected, overwrite, verifyMd5, cancellationToken);
         }
 
+        /// <summary>
+        /// Downloads the file named <paramref name="fileName"/> from <paramref name="httpsUrl"/>, for
+        /// <see cref="PrideReviewerClient"/>, whose files have no public location. With <paramref name="expected"/>, its size
+        /// is checked and it is searched for EBI's error text.
+        /// </summary>
+        internal Task<string> DownloadFromAsync(string httpsUrl, string fileName, string destinationDirectory,
+            PrideFileChecksum expected, bool overwrite, CancellationToken cancellationToken) =>
+            DownloadFileCoreAsync(new PrideArchiveFile { FileName = fileName }, destinationDirectory, expected, overwrite,
+                verifyMd5: false, cancellationToken, httpsUrl: httpsUrl);
+
         /// <param name="singleAttempt">
         /// One attempt, with no retry of a transient failure: <see cref="DownloadFileWithPolicyAsync"/> runs its own.
         /// </param>
-        /// <param name="httpsUrl">Where to download from; null for the file's own HTTPS location. Set by <see cref="PrideDownloadPolicy.HttpsLocation"/>.</param>
+        /// <param name="httpsUrl">Where to download from; null for the file's own HTTPS location. Set by <see cref="PrideDownloadPolicy.HttpsLocation"/>, and by <see cref="DownloadFromAsync"/>.</param>
         /// <param name="bytes">Receives the bytes the download received, as it ends; null when nobody counts them.</param>
         private async Task<string> DownloadFileCoreAsync(PrideArchiveFile file, string destinationDirectory,
             PrideFileChecksum expected, bool overwrite, bool verifyMd5, CancellationToken cancellationToken,
@@ -1093,7 +1106,7 @@ namespace UsefulProteomicsDatabases
         }
 
         private static string SizeMismatch(long length, PrideFileChecksum expected) =>
-            $"came to {length} bytes where PRIDE's checksum list records {expected.SizeBytes}";
+            $"came to {length} bytes where {expected.Source} records {expected.SizeBytes}";
 
         private static string ServerErrorMismatch(long offset) =>
             $"holds a server error response (\"<Error><Code>\") at byte {offset}, written into the file in place of its own bytes";

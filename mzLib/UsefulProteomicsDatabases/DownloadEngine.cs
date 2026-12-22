@@ -94,6 +94,12 @@ namespace UsefulProteomicsDatabases
                 described ?? $"'{requestUri}'");
 
         /// <summary>
+        /// Whether a failed download's message repeats the reason the server wrote after its status. False where a server's
+        /// words could repeat a secret it was sent (<see cref="PrideReviewerClient"/>).
+        /// </summary>
+        internal bool QuotesReason { get; set; } = true;
+
+        /// <summary>
         /// <see cref="GetAsync"/> for a request that carries headers of its own (a resumed download's
         /// <c>Range</c>). Takes ownership of <paramref name="request"/>.
         /// </summary>
@@ -286,7 +292,7 @@ namespace UsefulProteomicsDatabases
 
                 if (!response.IsSuccessStatusCode)
                     throw StatusFailure(response,
-                        $"{_serviceName} download failed with status {(int)response.StatusCode} {response.ReasonPhrase} for {described}.");
+                        $"{_serviceName} download failed with status {(int)response.StatusCode}{(QuotesReason ? " " + response.ReasonPhrase : "")} for {described}.");
 
                 long? expectedLength;
                 if (resumed)
@@ -536,7 +542,7 @@ namespace UsefulProteomicsDatabases
             {
                 if (!response.IsSuccessStatusCode)
                     throw StatusFailure(response,
-                        $"{_serviceName} download failed with status {(int)response.StatusCode} {response.ReasonPhrase} for {described}.");
+                        $"{_serviceName} download failed with status {(int)response.StatusCode}{(QuotesReason ? " " + response.ReasonPhrase : "")} for {described}.");
 
                 if (response.StatusCode != HttpStatusCode.PartialContent)
                     throw new MzLibUtil.MzLibException(validator != null
