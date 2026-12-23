@@ -145,6 +145,17 @@ namespace UsefulProteomicsDatabases
             return false;
         }
 
+        /// <summary>
+        /// The terms with a direct is_a edge to <paramref name="accession"/>, in accession order. Empty for an accession
+        /// this vocabulary does not hold.
+        ///
+        /// Internal, for <see cref="InstrumentVendorCvTerms"/>.
+        /// </summary>
+        internal IEnumerable<CvParam> ChildrenOf(string accession) => _isAParents
+            .Where(term => term.Value.Contains(accession, StringComparer.OrdinalIgnoreCase))
+            .OrderBy(term => term.Key, StringComparer.Ordinal)
+            .Select(term => _byAccession[term.Key]);
+
         private static ControlledVocabulary Load(string resourceName, string label)
         {
             var assembly = typeof(ControlledVocabulary).Assembly;
