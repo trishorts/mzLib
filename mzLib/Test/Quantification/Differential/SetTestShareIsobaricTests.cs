@@ -85,13 +85,13 @@ public class SetTestShareIsobaricTests
             members.Select(m => new SetMemberAssignment { Member = m, ProteinGroup = m + "_C1" }).ToList());
     }
 
-    /// <summary>Reference changes 1, 2 and 3: (0.15 x 2)^2 = 0.09, and (0.25 + 1 + 2.25) / 9 = 0.3889. One of -2: 0.09 + 1.</summary>
+    /// <summary>Changes of 1, 2 and 3 add a third of each: (0.15 x 2)^2 = 0.09, and (0.25 + 1 + 2.25) / 9 = 0.3889. One of -2: 0.09 + 1.</summary>
     [Test]
     public void TheAddedVariance_IsTheSharedPartAndEachProteinsOwn()
     {
-        Assert.That(ShareModel.CompressionVariance(new[] { 1.0, 2, 3 }), Is.EqualTo(0.09 + 3.5 / 9).Within(1e-12));
+        Assert.That(ShareModel.CompressionVariance(new[] { 1 / 3.0, 2 / 3.0, 1 }), Is.EqualTo(0.09 + 3.5 / 9).Within(1e-12));
         Assert.That(ShareModel.CompressionVariance(new[] { -2.0 }), Is.EqualTo(1.09).Within(1e-12));
-        Assert.That(ShareModel.CompressionVariance(new[] { 1.0, -1 }), Is.EqualTo(0.125).Within(1e-12), "opposite changes share no direction");
+        Assert.That(ShareModel.CompressionVariance(new[] { 0.5, -0.5 }), Is.EqualTo(0.125).Within(1e-12), "opposite changes share no direction");
     }
 
     /// <summary>
@@ -194,14 +194,42 @@ public class SetTestShareIsobaricTests
         Assert.That((o.Untested, o.UntestedReason, o.Test), Is.EqualTo((SetVerdictName.NotRun, SetNotRunReason.PlexNotEvened, (SetVerdict?)null)));
     }
 
-    /// <summary>Gb is seen in old samples only in the first plex and in young only in the second, so its own change is one with the plexes'.</summary>
+    /// <summary>
+    /// Gb is seen in old samples only in the first plex and in young only in the second, so alone it is not run: its change is one with the
+    /// plexes'. In a set it does not stop the others: they carry the effect, and the values' weights add up to it.
+    /// </summary>
     [Test]
-    public void AMemberWhoseOwnChangeCannotBeRead_IsNotRunNamingWhy()
+    public void AMemberThatCannotBeTestedAlone_DoesNotStopItsSet()
     {
         string[][] plexes = { new[] { "o1", "o2", "o3", "y1", "y2" }, new[] { "o4", "o5", "y3", "y4", "y5" } };
-        var o = Run(Members, plexes: plexes, value: (m, _, s) => m == "Gb" && (s is "y1" or "y2" or "o4" or "o5") ? double.NaN : null);
-        Assert.That(o.ShareMembers.Select(x => x.Assignment.State), Is.All.EqualTo(SetMemberStateFromRow.Tested));
-        Assert.That((o.Untested, o.UntestedReason), Is.EqualTo((SetVerdictName.NotRun, AnalysisDesign.NotEstimableConfounded)));
+        double? Value(string m, string p, string s) => m == "Gb" && (s is "y1" or "y2" or "o4" or "o5") ? double.NaN : null;
+        var alone = Run(new[] { "Gb" }, plexes: plexes, value: Value);
+        Assert.That(alone.ShareMembers.Single().Assignment.State, Is.EqualTo(SetMemberStateFromRow.Tested));
+        Assert.That((alone.Untested, alone.UntestedReason), Is.EqualTo((SetVerdictName.NotRun, AnalysisDesign.NotEstimableConfounded)));
+
+        var e = Run(Members, plexes: plexes, value: Value).Test!.Estimate;
+        Assert.That(e.Terms, Is.EqualTo(3));
+        Assert.That(e.Log2Effect, Is.EqualTo(-0.8).Within(0.1));
+        Assert.That(e.ReferenceChange, Is.EqualTo(1).Within(0.1));
+    }
+
+    /// <summary>The weights reproduce the effect from the values, with members missing from samples and a plex.</summary>
+    [Test]
+    public void EachValuesWeight_IsWhatItAddsToTheEffect()
+    {
+        var t = Toy(new[] { "Ga" }, plexes: new[] { new[] { "o1", "o2", "y1", "y2" }, new[] { "o3", "y3", "y4", "y5" } });
+        var plexOf = t.Table.Samples.ToDictionary(s => s, s => s is "o1" or "o2" or "y1" or "y2" ? "plex1" : "plex2");
+        var rng = new Random(3);
+        var values = t.Table.Samples.SelectMany(s => new[] { "A", "B", "C" }.Where(m => !(m == "B" && s == "o1") && !(m == "C" && plexOf[s] == "plex2"))
+            .Select(m => (Level: m + plexOf[s], Sample: s, Log2: 10 * rng.NextDouble()))).ToList();
+        var e = SetModel.FitValues(t.Setup, values, out _, plexOf)!;
+        Assert.That(e.ValueWeights.Zip(values, (w, v) => w * v.Log2).Sum(), Is.EqualTo(e.Log2Effect).Within(1e-9));
+        for (int i = 0; i < values.Count; i++)
+        {
+            var moved = values.ToList();
+            moved[i] = (moved[i].Level, moved[i].Sample, moved[i].Log2 + 1);
+            Assert.That(SetModel.FitValues(t.Setup, moved, out _, plexOf)!.Log2Effect - e.Log2Effect, Is.EqualTo(e.ValueWeights[i]).Within(1e-9));
+        }
     }
 
     /// <summary>The member states are the label-free ones.</summary>

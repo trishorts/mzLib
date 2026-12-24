@@ -30,13 +30,14 @@ public static class ShareModel
     internal const double OwnCompression = 0.5;
 
     /// <summary>
-    /// The variance unequal ratio compression adds to an average share change: (0.15 x the average r)^2 + the sum of (0.5 r)^2 over
-    /// the members, divided by their number squared, where r is a member's own log2 change (its reference peptides').
+    /// The variance unequal ratio compression adds to an average share change: (0.15 x the sum of c)^2 + the sum of (0.5 c)^2, where a
+    /// member's c is what its own log2 change (its reference peptides') would add to the average: with every value present, its
+    /// change over the number of members.
     /// </summary>
-    internal static double CompressionVariance(IReadOnlyList<double> referenceChanges)
+    internal static double CompressionVariance(IReadOnlyCollection<double> contributions)
     {
-        double common = CommonCompression * referenceChanges.Average();
-        return common * common + referenceChanges.Sum(r => OwnCompression * r * OwnCompression * r) / referenceChanges.Count / referenceChanges.Count;
+        double common = CommonCompression * contributions.Sum();
+        return common * common + contributions.Sum(c => OwnCompression * c * OwnCompression * c);
     }
 
     /// <summary>
@@ -83,7 +84,7 @@ public static class ShareModel
         }
         var values = new List<(string Level, string Sample, double Log2)>();
         var plexOf = normalized.IsIsobaric ? new Dictionary<string, string>(StringComparer.Ordinal) : null;
-        var changes = new List<double>();
+        var ownChange = new List<(string Member, double Log2)>(); // evened, beside each value
         int peptides = 0;
         foreach (var (member, classes) in members)
         {
@@ -97,12 +98,9 @@ public static class ShareModel
             // Peptides summarized in parts (samples no chain of them links) make a level per part.
             var shares = marker.Values.Join(reference.Values, m => m.SampleId, r => r.SampleId, (m, r) => (Marker: m, Reference: r)).ToList();
             values.AddRange(shares.Select(s => (string.Join('\t', member, s.Marker.Nuisance, s.Reference.Nuisance), s.Marker.SampleId, s.Marker.Log2 - s.Reference.Log2)));
-            if (plexOf is null || shares.Count == 0) continue;
+            if (plexOf is null) continue;
             foreach (var (_, r) in shares) plexOf[r.SampleId] = r.Plex!;
-            // The protein's own change, over the samples whose shares enter.
-            if (SetModel.FitValues(setup, shares.Select(s => (s.Reference.Nuisance, s.Reference.SampleId, s.Reference.Log2 - shifts![s.Reference.SampleId])).ToList(),
-                    out notRun, plexOf, allowExact: true) is not { } own) return null;
-            changes.Add(own.Log2Effect);
+            ownChange.AddRange(shares.Select(s => (member, s.Reference.Log2 - shifts![s.Reference.SampleId])));
         }
         if (values.Count == 0)
         {
@@ -112,13 +110,15 @@ public static class ShareModel
         if (SetModel.FitValues(setup, values, out notRun, plexOf) is not { } fit) return null;
         fit = fit with { ModelUsed = members.Count == 1 ? ShareSummary : ShareSetSummary, Terms = members.Count, Peptides = peptides };
         if (plexOf is null) return fit;
+        // Each protein's own change, weighed as its shares weigh in the effect.
+        var changes = ownChange.Zip(fit.ValueWeights).GroupBy(t => t.First.Member, StringComparer.Ordinal).Select(g => g.Sum(t => t.First.Log2 * t.Second)).ToList();
         double sampled = fit.StandardError * fit.StandardError, added = CompressionVariance(changes), total = sampled + added;
         return fit with
         {
             StandardError = Math.Sqrt(total),
             Df = fit.Df * (total / sampled) * (total / sampled),
             DfMethod = DfCompression,
-            ReferenceChange = changes.Average(),
+            ReferenceChange = changes.Sum(),
             CompressionVariance = added,
         };
     }
