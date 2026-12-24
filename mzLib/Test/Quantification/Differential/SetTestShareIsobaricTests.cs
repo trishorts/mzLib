@@ -153,6 +153,14 @@ public class SetTestShareIsobaricTests
         Assert.That(level.Log2Effect, Is.EqualTo(0.6).Within(0.1));
         Assert.That(shifted.Log2Effect, Is.EqualTo(level.Log2Effect).Within(1e-9));
         Assert.That(shifted.StandardError, Is.EqualTo(level.StandardError).Within(1e-9));
+
+        // The plex is a term of its own: samples that do not name it as their batch give the same answer.
+        var t = Toy(new[] { "Ga" }, "up", plexes, (m, p, s) => Value(m, p, s, 2));
+        var bare = SetContrastSetup.Build(t.Part.Contrasts.Single(), t.Setup.Samples.Select(s => s with { Batch = null }).ToList(),
+            new DesignSpec { Factors = new[] { new FactorSpec(AnalysisSample.ConditionFactor, "young") } });
+        var unnamed = ShareTest.Run(t.Part, t.Part.Contrasts.Single(), bare, t.Resolved, t.Table, true, t.Sequences, t.Genes).Test!.Estimate;
+        Assert.That((unnamed.Log2Effect, unnamed.StandardError, unnamed.Df), Is.EqualTo((shifted.Log2Effect, shifted.StandardError, shifted.Df)).Within(1e-6));
+
         double sampled = shifted.StandardError * shifted.StandardError - shifted.CompressionVariance;
         Assert.That(shifted.Df * Math.Pow(sampled / (sampled + shifted.CompressionVariance), 2), Is.EqualTo(5).Within(1e-6));
     }

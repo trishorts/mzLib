@@ -428,8 +428,8 @@ public static class SetModel
         {
             int[] at = plex.ToArray();
             var (x, levels, samples) = LevelDesign(at.Select(i => values[i]).ToList());
-            double all = samples.Sum(s => ofSample[s]);
-            double[] inPlex = Functional(x, levels.Select(_ => all / levels.Count).Concat(samples.Skip(1).Select(s => ofSample[s])).ToArray());
+            // The samples of a plex weigh 0 together (its term takes up their mean), so the members' levels weigh nothing.
+            double[] inPlex = Functional(x, new double[levels.Count].Concat(samples.Skip(1).Select(s => ofSample[s])).ToArray());
             for (int i = 0; i < at.Length; i++) weights[at[i]] = inPlex[i];
         }
         return weights;
