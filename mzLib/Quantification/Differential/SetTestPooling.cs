@@ -19,6 +19,11 @@ public static class SetPoolingName
     /// Knapp and Hartung's ad hoc correction (<see cref="RandomEffectsInference.HartungKnappAdHoc"/>).
     /// </summary>
     public const string PooledModel = "random_effects_hartung_knapp_adhoc";
+    /// <summary>
+    /// <c>model_used</c> of a pooled share row with a dataset read from isobaric reporters: <see cref="PooledModel"/>, its variance raised by
+    /// what unequal ratio compression can do to every dataset alike (<see cref="SetPooling"/>'s remarks).
+    /// </summary>
+    public const string PooledShareModel = PooledModel + "_compression";
     /// <summary><c>df_method</c> of a pooled row: k − 1, as both Hartung–Knapp forms have it.</summary>
     public const string PooledDfMethod = "hartung_knapp";
 
@@ -90,7 +95,9 @@ public sealed record SetPooledResult
     public string? NotRun { get; init; }
     /// <summary>
     /// The pooled estimate: DerSimonian–Laird's estimate with the Hartung–Knapp standard error under the ad hoc correction,
-    /// never below the DerSimonian–Laird one, on k − 1 degrees of freedom; null when not run.
+    /// never below the DerSimonian–Laird one, on k − 1 degrees of freedom; null when not run. With a share read from isobaric
+    /// reporters among the datasets, <see cref="SetEstimate.ReferenceChange"/> is the datasets' weighted sum, the label-free ones
+    /// adding 0, and <see cref="SetEstimate.CompressionVariance"/> the variance added for it.
     /// </summary>
     public SetEstimate? Estimate { get; init; }
     /// <summary>The prediction's test on <see cref="Estimate"/> (<see cref="SetVerdict.Test"/>); null when not run.</summary>
@@ -184,6 +191,13 @@ public sealed record SetPoolingResult
 /// <c>n_datasets_agree</c>, the "supported in at least 2" p and the Benjamini–Bogomolov rows cover the pooled datasets
 /// only; R counts the aging primaries <c>supported</c>; a pooled row whose estimate and standard error cannot be formed in
 /// double precision is not run (<see cref="SetPoolingName.PooledNotComputable"/>), so one such part never stops the run.
+/// </para>
+/// <para>
+/// <b>Shares read from isobaric reporters.</b> Reporters at a marker show less of a protein's own change than those at its other
+/// peptides, in every dataset alike: on nine known mixtures the false share change was 0 to −0.15 of the protein's. More datasets do not
+/// average that out, so the pooled variance gains (<see cref="ShareModel.CommonCompression"/> × Σwᵢrᵢ)², rᵢ a dataset's
+/// <see cref="SetEstimate.ReferenceChange"/> with its sign (0 when label-free) and wᵢ its pooling weight, all summing to 1 (QuantProject
+/// <c>results/sharetmt/POOLING.md</c>).
 /// </para>
 /// <para>
 /// <b>The families:</b> one Benjamini–Hochberg family of aging primaries and one of maturation primaries, each at 0.05.
@@ -356,12 +370,14 @@ public static class SetPooling
         if (!(double.IsFinite(meta.Estimate) && double.IsFinite(meta.StandardError) && meta.StandardError > 0))
             return pooled with { NotRun = SetPoolingName.PooledNotComputable };
 
+        // The weights that average the datasets' β̄.
+        double[] weights = tests.Select(t => 1 / (t.Estimate.StandardError * t.Estimate.StandardError + meta.Tau2)).ToArray();
+        double Averaged(Func<SetVerdict, double> of) => weights.Zip(tests, (w, t) => w * of(t)).Sum() / weights.Sum();
         double? mrnaMean = null;
         if (part.Prediction is SetPrediction.AttenuatedDown or SetPrediction.AttenuatedUp)
         {
             // Ruled by the user 2026-11-14: the bound averages the datasets' m̄ with the weights that average their β̄.
-            double[] w = tests.Select(t => 1 / (t.Estimate.StandardError * t.Estimate.StandardError + meta.Tau2)).ToArray();
-            mrnaMean = w.Zip(tests, (wi, t) => wi * t.MrnaMean!.Value).Sum() / w.Sum();
+            mrnaMean = Averaged(t => t.MrnaMean!.Value);
         }
         var estimate = new SetEstimate
         {
@@ -371,6 +387,17 @@ public static class SetPooling
             DfMethod = SetPoolingName.PooledDfMethod,
             ModelUsed = SetPoolingName.PooledModel,
         };
+        if (tests.Any(t => t.Estimate.ReferenceChange is not null))
+        {
+            double change = Averaged(t => t.Estimate.ReferenceChange ?? 0), lean = ShareModel.CommonCompression * change;
+            estimate = estimate with
+            {
+                StandardError = Math.Sqrt(meta.StandardError * meta.StandardError + lean * lean),
+                ModelUsed = SetPoolingName.PooledShareModel,
+                ReferenceChange = change,
+                CompressionVariance = lean * lean,
+            };
+        }
         return pooled with
         {
             Estimate = estimate,
