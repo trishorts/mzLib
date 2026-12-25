@@ -390,22 +390,37 @@ public static class ShareMemberStates
     /// <returns>One result per member, in <paramref name="resolved"/>'s order.</returns>
     public static IReadOnlyList<ShareMemberResult> Apply(SetDatasetContrast contrast, SetPrediction prediction,
         IReadOnlyList<SetMemberAssignment> resolved, SetContrastSetup setup, ObservationTable normalized,
+        ShareSequenceIndex sequences, SetGeneIndex genes) =>
+        Apply(contrast, prediction, resolved, setup, ShareValues.Of(normalized), sequences, genes);
+
+    /// <summary>As the label-free overload, on an isobaric table: a peptide has a value in a sample when any of its ions does.</summary>
+    /// <param name="contrast">The dataset contrast; each member's row gives its accession and region.</param>
+    /// <param name="prediction">The part's prediction.</param>
+    /// <param name="resolved">Its members, resolved (<see cref="SetMemberResolver.Resolve"/>).</param>
+    /// <param name="setup">The contrast's setup; its samples on each side are counted.</param>
+    /// <param name="normalized">The dataset's normalized isobaric table (<see cref="IsobaricNormalization.Apply"/>).</param>
+    /// <param name="sequences">The search's databases' sequences.</param>
+    /// <param name="genes">The same databases' gene names.</param>
+    public static IReadOnlyList<ShareMemberResult> Apply(SetDatasetContrast contrast, SetPrediction prediction,
+        IReadOnlyList<SetMemberAssignment> resolved, SetContrastSetup setup, IsobaricObservationTable normalized,
+        ShareSequenceIndex sequences, SetGeneIndex genes) =>
+        Apply(contrast, prediction, resolved, setup, ShareValues.Of(normalized), sequences, genes);
+
+    internal static IReadOnlyList<ShareMemberResult> Apply(SetDatasetContrast contrast, SetPrediction prediction,
+        IReadOnlyList<SetMemberAssignment> resolved, SetContrastSetup setup, ShareValues normalized,
         ShareSequenceIndex sequences, SetGeneIndex genes)
     {
         ArgumentNullException.ThrowIfNull(contrast);
         ArgumentNullException.ThrowIfNull(resolved);
         ArgumentNullException.ThrowIfNull(setup);
-        ArgumentNullException.ThrowIfNull(normalized);
         ArgumentNullException.ThrowIfNull(sequences);
         ArgumentNullException.ThrowIfNull(genes);
         var column = normalized.Samples.Select((s, i) => (s, i)).ToDictionary(t => t.s, t => t.i, StringComparer.Ordinal);
         int[] Columns(IReadOnlyList<string> samples) => samples.Select(s => column.TryGetValue(s, out int c) ? c
             : throw new ArgumentException($"The table has no sample '{s}'.", nameof(normalized))).ToArray();
         int[] numerator = Columns(setup.NumeratorSamples), denominator = Columns(setup.DenominatorSamples);
-        var rowOf = new Dictionary<ObservedPeptide, int>(ReferenceEqualityComparer.Instance);
-        for (int i = 0; i < normalized.Peptides.Count; i++) rowOf[normalized.Peptides[i]] = i;
         int SamplesWithValue(IReadOnlyList<ObservedPeptide> peptides, int[] side) =>
-            side.Count(c => peptides.Any(p => double.IsFinite(normalized.Log2Intensity(rowOf[p], c))));
+            side.Count(c => peptides.Any(p => normalized.HasValue(p, c)));
 
         var results = new List<ShareMemberResult>();
         foreach (var assignment in resolved)
@@ -445,7 +460,7 @@ public static class ShareMemberStates
             int mn = SamplesWithValue(classes.Markers, numerator), md = SamplesWithValue(classes.Markers, denominator);
             int rn = SamplesWithValue(classes.References, numerator), rd = SamplesWithValue(classes.References, denominator);
             int referencesWithValue = classes.References
-                .Where(p => numerator.Concat(denominator).Any(c => double.IsFinite(normalized.Log2Intensity(rowOf[p], c))))
+                .Where(p => numerator.Concat(denominator).Any(c => normalized.HasValue(p, c)))
                 .Select(p => p.BaseSequence).Distinct(StringComparer.Ordinal).Count();
             result = result with
             {

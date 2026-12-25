@@ -85,6 +85,37 @@ public class SetTestPoolingTests
     private static SetPooledResult Pooled(SetPoolingResult result, string part) =>
         result.Parts.Single(p => p.Part.HypothesisId == part).Pooled!;
 
+    // ── shares read from isobaric reporters ──────────────────────────────────
+
+    /// <summary>
+    /// Two shares from reporters and one label-free, all β̄ = 0.3, so τ² = 0 and the pooled variance is 1/Σ(1/se²). Weights 100, 25 and
+    /// 100 of 225; the proteins' own changes −0.9, +0.9 and none average to (−90 + 22.5)/225 = −0.3. The variance is 1/225 plus
+    /// (0.15·0.3)² = 0.002025, on the same 2 df.
+    /// </summary>
+    [Test]
+    public void SharesFromReporters_PoolWithTheErrorTheyHaveInCommon()
+    {
+        var freeze = Freeze(new[] { "D1", "D2", "D3" }.Select(d => Row("H", "up", d)).ToArray());
+        var part = Part(freeze, "H");
+        SetEstimate Pool(params (double Se, double? Change)[] datasets)
+        {
+            var outcomes = datasets.Select((d, i) => Tested(part, Contrast(part, $"D{i + 1}"), 0.3, d.Se) with
+            {
+                Test = SetVerdict.Test(part.Prediction, Estimate(0.3, d.Se, 10) with { ReferenceChange = d.Change }, null, null, null),
+            }).ToList();
+            return Pooled(SetPooling.Run(freeze, QuantBasis.MsmsOnly, outcomes), "H").Estimate!;
+        }
+
+        var shares = Pool((0.1, -0.9), (0.2, 0.9), (0.1, null));
+        Assert.That((shares.ReferenceChange!.Value, shares.CompressionVariance, shares.StandardError), Is.EqualTo((-0.3, 0.002025, Math.Sqrt(1 / 225.0 + 0.002025))).Within(1e-12));
+        Assert.That((shares.Log2Effect, shares.Df), Is.EqualTo((0.3, 2.0)).Within(1e-12));
+        Assert.That(shares.ModelUsed, Is.EqualTo("random_effects_hartung_knapp_adhoc_compression"));
+
+        var labelFree = Pool((0.1, null), (0.2, null), (0.1, null));
+        Assert.That(labelFree.StandardError, Is.EqualTo(1 / 15.0).Within(1e-12));
+        Assert.That((labelFree.ModelUsed, labelFree.ReferenceChange, labelFree.CompressionVariance), Is.EqualTo((SetPoolingName.PooledModel, (double?)null, 0.0)));
+    }
+
     // ── one scenario against R ───────────────────────────────────────────────
 
     /// <summary>

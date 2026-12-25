@@ -145,16 +145,17 @@ internal static class FeatureObservationBuilder
     /// <summary>
     /// Isobaric: each ion in its plex run (an <see cref="IsobaricIonRow"/>) whose peptide is unique to a group, valued in at
     /// least <paramref name="minimumSamples"/> of the stratum's channel samples, gives one value per channel with a value.
+    /// <paramref name="groupOf"/> is as in <see cref="FromTable"/>.
     /// </summary>
     public static IReadOnlyDictionary<string, FeatureObservations> FromIsobaric(IsobaricObservationTable table,
-        IReadOnlyDictionary<string, AnalysisSample> samples, int minimumSamples)
+        IReadOnlyDictionary<string, AnalysisSample> samples, int minimumSamples, Func<ObservedPeptide, string?>? groupOf = null)
     {
         var values = new Dictionary<string, List<FeatureValue>>(StringComparer.Ordinal);
         var unique = new Dictionary<string, int>(StringComparer.Ordinal);
         for (int r = 0; r < table.Rows.Count; r++)
         {
             var row = table.Rows[r];
-            string? group = row.Peptide.UniqueProteinGroup;
+            string? group = groupOf is null ? row.Peptide.UniqueProteinGroup : groupOf(row.Peptide);
             if (group is null) continue;
             unique[group] = unique.GetValueOrDefault(group) + 1;
             var valued = table.SamplesOfPlex(row.Plex)

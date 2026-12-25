@@ -17,6 +17,13 @@ public static class SetNotRunReason
     public const string RepeatedIndividuals = "repeated_individuals";
     /// <summary>No chain of shared members links all the samples, so their set values cannot be compared.</summary>
     public const string NotLinked = "not_linked";
+    /// <summary>
+    /// A share read from isobaric reporters needs each protein's own change, and a plex had too few proteins measured in every
+    /// channel to even its channels on (<see cref="ShareModel"/>).
+    /// </summary>
+    public const string PlexNotEvened = "plex_not_evened";
+    /// <summary>A prediction of no change, on reporters read at MS2: they show only part of a true change.</summary>
+    public const string NoChangeFromMs2Reporters = "no_change_from_ms2_reporters";
     /// <summary>Nothing says how much samples vary: no more samples than design columns, or values that fit the design exactly.</summary>
     public const string NoSpread = "no_spread";
     /// <summary>
@@ -258,6 +265,12 @@ public sealed record SetEstimate
     public double ResidualVariance { get; init; } = double.NaN;
     /// <summary>Each sample's set value, log2; empty for a single.</summary>
     public IReadOnlyDictionary<string, double> SampleValues { get; init; } = new Dictionary<string, double>();
+    /// <summary>A share read from isobaric reporters: the average log2 change of the members' reference peptides; else null.</summary>
+    public double? ReferenceChange { get; init; }
+    /// <summary>The part of <see cref="StandardError"/> squared added for unequal ratio compression (<see cref="ShareModel.CompressionVariance"/>); 0 for label-free values.</summary>
+    public double CompressionVariance { get; init; }
+    /// <summary>Isobaric: how much each value moves <see cref="Log2Effect"/>, in the order given; the effect is their weighted sum.</summary>
+    internal IReadOnlyList<double> ValueWeights { get; init; } = Array.Empty<double>();
 }
 
 /// <summary>
@@ -330,21 +343,39 @@ public static class SetModel
     /// The members' values averaged to one per sample (<see cref="SampleAverages"/>), then the samples' averages ~ the contrast's
     /// design by ordinary least squares.
     /// </summary>
+    /// <param name="setup">The contrast's setup; must be run.</param>
+    /// <param name="values">The values; a level belongs to one plex.</param>
+    /// <param name="notRun">Why no estimate came out, when it is null.</param>
+    /// <param name="plexOf">Isobaric: each sample's plex. The averages are taken within each plex, and each plex is a term.</param>
     internal static SetEstimate? FitValues(SetContrastSetup setup, IReadOnlyList<(string Level, string Sample, double Log2)> values,
-        out string? notRun)
+        out string? notRun, IReadOnlyDictionary<string, string>? plexOf = null)
     {
-        var averages = SampleAverages(values);
-        if (averages is null)
+        var averages = new SortedDictionary<string, double>(StringComparer.Ordinal);
+        foreach (var plex in values.GroupBy(v => plexOf?[v.Sample] ?? "", StringComparer.Ordinal))
         {
-            notRun = SetNotRunReason.NotLinked;
-            return null;
+            if (SampleAverages(plex.ToList()) is not { } inPlex)
+            {
+                notRun = SetNotRunReason.NotLinked;
+                return null;
+            }
+            foreach (var (sample, average) in inPlex) averages.Add(sample, average);
         }
 
         // The design on the samples that have a value, as a protein's row is fitted.
         AnalysisDesign design = setup.Design!;
         var rows = Enumerable.Range(0, design.Samples.Count).Where(i => averages.ContainsKey(design.Samples[i].SampleId)).ToArray();
         double[,] matrix = design.Matrix;
-        var own = FeatureDesign.Build(Take(matrix, rows, Enumerable.Range(0, matrix.GetLength(1)).ToArray()), null, design.ColumnTerms);
+        double[,] common = Take(matrix, rows, Enumerable.Range(0, matrix.GetLength(1)).ToArray());
+        var plexes = plexOf is null ? new List<string>()
+            : rows.Select(i => plexOf[design.Samples[i].SampleId]).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+        double[,]? blocks = null;
+        if (plexes.Count > 1)
+        {
+            blocks = new double[rows.Length, plexes.Count - 1]; // the first plex is the reference
+            for (int i = 0; i < rows.Length; i++)
+                if (plexes.IndexOf(plexOf![design.Samples[rows[i]].SampleId]) is > 0 and var k) blocks[i, k - 1] = 1;
+        }
+        var own = FeatureDesign.Build(common, blocks, design.ColumnTerms, "plex");
         string estimability = own.Estimability(setup.Contrast!.Weights);
         if (estimability != AnalysisDesign.Estimable)
         {
@@ -353,8 +384,12 @@ public static class SetModel
         }
         var response = new double[1, rows.Length];
         for (int i = 0; i < rows.Length; i++) response[0, i] = averages[design.Samples[rows[i]].SampleId];
-        var fit = LinearModel.Fit(response, Take(matrix, rows, own.KeptCommon), maxThreads: 1);
-        double[] weights = own.KeptWeights(setup.Contrast.Weights);
+        var kept = new double[rows.Length, own.KeptColumns.Count];
+        for (int i = 0; i < rows.Length; i++)
+            for (int j = 0; j < own.KeptColumns.Count; j++)
+                kept[i, j] = own.KeptColumns[j] < own.CommonCount ? common[i, own.KeptColumns[j]] : blocks![i, own.KeptColumns[j] - own.CommonCount];
+        var fit = LinearModel.Fit(response, kept, maxThreads: 1);
+        double[] weights = own.KeptWeights(setup.Contrast.Weights).Concat(new double[own.KeptNuisance.Count]).ToArray();
         double se = fit.Sigma[0] * fit.ContrastStdevUnscaled(0, weights);
         if (!(se > 0))
         {
@@ -372,7 +407,32 @@ public static class SetModel
             Observations = values.Count,
             ResidualVariance = fit.Sigma[0] * fit.Sigma[0],
             SampleValues = averages,
+            ValueWeights = plexOf is null ? Array.Empty<double>()
+                : ValueWeights(values, plexOf, rows.Select(i => design.Samples[i].SampleId).Zip(Functional(kept, weights)).ToDictionary(t => t.First, t => t.Second, StringComparer.Ordinal)),
         };
+    }
+
+    /// <summary>What each response weighs in <paramref name="weights"/> of the coefficients of its least squares fit on <paramref name="design"/>.</summary>
+    private static double[] Functional(double[,] design, double[] weights)
+    {
+        var x = Matrix<double>.Build.DenseOfArray(design);
+        return (x * x.TransposeThisAndMultiply(x).Cholesky().Solve(Vector<double>.Build.Dense(weights))).ToArray();
+    }
+
+    /// <summary>Each value's weight in the effect, from its sample average's (<paramref name="ofSample"/>): <see cref="SampleAverages"/> run backwards.</summary>
+    private static double[] ValueWeights(IReadOnlyList<(string Level, string Sample, double Log2)> values,
+        IReadOnlyDictionary<string, string> plexOf, IReadOnlyDictionary<string, double> ofSample)
+    {
+        var weights = new double[values.Count];
+        foreach (var plex in Enumerable.Range(0, values.Count).GroupBy(i => plexOf[values[i].Sample], StringComparer.Ordinal))
+        {
+            int[] at = plex.ToArray();
+            var (x, levels, samples) = LevelDesign(at.Select(i => values[i]).ToList());
+            // The samples of a plex weigh 0 together (its term takes up their mean), so the members' levels weigh nothing.
+            double[] inPlex = Functional(x, new double[levels.Count].Concat(samples.Skip(1).Select(s => ofSample[s])).ToArray());
+            for (int i = 0; i < at.Length; i++) weights[at[i]] = inPlex[i];
+        }
+        return weights;
     }
 
     /// <summary>
@@ -381,20 +441,27 @@ public static class SetModel
     /// </summary>
     private static SortedDictionary<string, double>? SampleAverages(IReadOnlyList<(string Level, string Sample, double Log2)> values)
     {
+        var (x, levels, samples) = LevelDesign(values);
+        if (!LinearModel.HasFullColumnRank(x)) return null;
+        var fitted = Matrix<double>.Build.DenseOfArray(x).QR().Solve(Vector<double>.Build.DenseOfEnumerable(values.Select(v => v.Log2)));
+        double mean = fitted.Take(levels.Count).Average();
+        return new SortedDictionary<string, double>(samples.Select((s, i) => (s, i))
+            .ToDictionary(t => t.s, t => mean + (t.i == 0 ? 0 : fitted[levels.Count + t.i - 1])), StringComparer.Ordinal);
+    }
+
+    /// <summary>The design of <c>value ~ member + sample</c>: a column per level, then one per sample after the first, whose term is 0.</summary>
+    private static (double[,] X, List<string> Levels, List<string> Samples) LevelDesign(IReadOnlyList<(string Level, string Sample, double Log2)> values)
+    {
         var levels = values.Select(v => v.Level).Distinct(StringComparer.Ordinal).ToList();
         var samples = values.Select(v => v.Sample).Distinct(StringComparer.Ordinal).ToList();
-        var x = new double[values.Count, levels.Count + samples.Count - 1]; // the first sample's term is 0
+        var x = new double[values.Count, levels.Count + samples.Count - 1];
         for (int i = 0; i < values.Count; i++)
         {
             x[i, levels.IndexOf(values[i].Level)] = 1;
             int s = samples.IndexOf(values[i].Sample);
             if (s > 0) x[i, levels.Count + s - 1] = 1;
         }
-        if (!LinearModel.HasFullColumnRank(x)) return null;
-        var fitted = Matrix<double>.Build.DenseOfArray(x).QR().Solve(Vector<double>.Build.DenseOfEnumerable(values.Select(v => v.Log2)));
-        double mean = fitted.Take(levels.Count).Average();
-        return new SortedDictionary<string, double>(samples.Select((s, i) => (s, i))
-            .ToDictionary(t => t.s, t => mean + (t.i == 0 ? 0 : fitted[levels.Count + t.i - 1])), StringComparer.Ordinal);
+        return (x, levels, samples);
     }
 
     private static double[,] Take(double[,] matrix, IReadOnlyList<int> rows, IReadOnlyList<int> columns)
