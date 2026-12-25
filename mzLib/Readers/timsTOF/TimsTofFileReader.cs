@@ -45,6 +45,12 @@ namespace Readers
         {
             FaultyFrameIds = new();
         }
+        /// <summary>
+        /// For diaPASEF files: whether ions of one m/z but different mobility stay separate peaks, each with its 1/K0 in
+        /// <see cref="TimsDataScan.PeakOneOverK0"/>. False by default: each scan is then summed over its mobility range. Set it
+        /// before loading. It cannot be combined with peak trimming.
+        /// </summary>
+        public bool SplitPeaksByMobility { get; set; }
         private UInt64? _fileHandle;
         private Object _fileLock;
         private SQLiteConnection? _sqlConnection;
@@ -619,6 +625,9 @@ namespace Readers
         /// </summary>
         private void LoadDiaScans(FilteringParams filteringParams)
         {
+            if (SplitPeaksByMobility && filteringParams != null && (filteringParams.ApplyTrimmingToMs1 || filteringParams.ApplyTrimmingToMsMs))
+                throw new MzLibException("Peaks cannot be trimmed when they are split by mobility: trimming would lose which 1/K0 belongs to which peak.");
+
             Dictionary<long, List<DiaWindowRecord>> windowsByFrame = GetDiaWindowsByFrame();
             var scansByFrame = new List<TimsDataScan>[NumberOfFrames];
             Parallel.ForEach(
@@ -694,7 +703,9 @@ namespace Readers
         private TimsDataScan GetDiaScan(FrameProxy frame, int scanStart, int scanEnd, DiaWindowRecord? window, FilteringParams filteringParams)
         {
             int msnOrder = window.HasValue ? 2 : 1;
-            MzSpectrum spectrum = TofSpectraMerger.MergeFrameScansToSpectrum(frame, scanStart, scanEnd, FrameProxyFactory, filteringParams, msnOrder);
+            (MzSpectrum spectrum, float[] peakOneOverK0) = SplitPeaksByMobility
+                ? TofSpectraMerger.MergeFrameScansByMobility(frame, scanStart, scanEnd, FrameProxyFactory)
+                : (TofSpectraMerger.MergeFrameScansToSpectrum(frame, scanStart, scanEnd, FrameProxyFactory, filteringParams, msnOrder), null);
             if (spectrum == null || spectrum.Size < 1)
                 return null;
 
@@ -722,7 +733,10 @@ namespace Readers
                 isolationMZ: window?.IsolationMz,
                 isolationWidth: window?.IsolationWidth,
                 dissociationType: window.HasValue ? DissociationType.CID : null,
-                hcdEnergy: window?.CollisionEnergy.ToString());
+                hcdEnergy: window?.CollisionEnergy.ToString())
+            {
+                PeakOneOverK0 = peakOneOverK0
+            };
         }
 
         /// <summary>

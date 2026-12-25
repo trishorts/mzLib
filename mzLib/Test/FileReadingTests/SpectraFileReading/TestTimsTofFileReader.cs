@@ -155,6 +155,89 @@ namespace Test.FileReadingTests.SpectraFileReading
         }
 
         [Test]
+        public static void TestCentroidByMobilitySplitsOnlyAtValleys()
+        {
+            double[] mzLookup = Enumerable.Range(0, 20).Select(i => 500 + i * 0.003).ToArray();
+            double[] oneOverK0Lookup = Enumerable.Range(0, 200).Select(i => 1.6 - i * 0.001).ToArray();
+            // TOF index 10: one ion around mobility scan 30, another around 60, a stray point between them with a valley on
+            // each side, and a point far away. Index 11 adds to the first ion. Index 15 is another m/z.
+            var points = new List<(uint Index, int Scan, int Intensity)>
+            {
+                (10, 29, 50), (10, 30, 100), (10, 31, 50), (10, 45, 5), (10, 59, 40), (10, 60, 80), (10, 61, 40), (10, 150, 7),
+                (11, 30, 20), (15, 30, 9)
+            };
+
+            var (mzs, intensities, oneOverK0) = TofSpectraMerger.CentroidByMobility(points.Select(p => p.Index).ToArray(),
+                points.Select(p => p.Scan).ToArray(), points.Select(p => p.Intensity).ToArray(), mzLookup, oneOverK0Lookup);
+
+            NUnit.Framework.Assert.Multiple(() =>
+            {
+                NUnit.Framework.Assert.That(mzs, Is.Ordered);
+                // The peaks at one m/z differ in it only by rounding or by index 11's share, so they are compared by 1/K0
+                var byMobility = oneOverK0.Zip(intensities).OrderBy(p => p.First).ThenBy(p => p.Second).ToArray();
+                NUnit.Framework.Assert.That(byMobility.Select(p => p.First), Is.EqualTo(new[] { 1.45f, 1.54f, 1.555f, 1.57f, 1.57f }).Within(0.0005f));
+                NUnit.Framework.Assert.That(byMobility.Select(p => p.Second), Is.EqualTo(new[] { 7, 160, 5, 9, 220 }));
+                NUnit.Framework.Assert.That(mzs[^1], Is.EqualTo(mzLookup[15]).Within(1e-9));
+            });
+        }
+
+        /// <summary>A valley splits a peak only if it is below half of the peaks on both sides, not of one alone.</summary>
+        [TestCase(100, 70, 100, 1)]
+        [TestCase(100, 70, 200, 1)]
+        [TestCase(200, 70, 100, 1)]
+        [TestCase(100, 30, 200, 2)]
+        [TestCase(200, 30, 100, 2)]
+        public static void TestCentroidByMobilityNeedsAValleyOnBothSides(int left, int valley, int right, int expectedPeaks)
+        {
+            // Three plateaus of 20 mobility scans, wide enough that smoothing keeps their heights
+            int[] scans = Enumerable.Range(30, 60).ToArray();
+            int[] trace = scans.Select(scan => scan < 50 ? left : scan < 70 ? valley : right).ToArray();
+            double[] lookup = Enumerable.Range(0, 200).Select(i => 1.6 - i * 0.001).ToArray();
+
+            var (_, intensities, _) = TofSpectraMerger.CentroidByMobility(scans.Select(_ => 10u).ToArray(), scans, trace, lookup, lookup);
+
+            NUnit.Framework.Assert.That(intensities.Length, Is.EqualTo(expectedPeaks));
+            NUnit.Framework.Assert.That(intensities.Sum(), Is.EqualTo(trace.Sum()));
+        }
+
+        [Test]
+        public static void TestSplitPeaksByMobilityOnlyDividesTheSummedPeaks()
+        {
+            string diaFilePath = Path.Combine(TestContext.CurrentContext.TestDirectory, "DataFiles", "timsTOF_DIA.d");
+            var summedReader = new TimsTofFileReader(diaFilePath);
+            var summed = summedReader.LoadAllStaticData(maxThreads: 4).Scans.Cast<TimsDataScan>().ToArray();
+            var split = new TimsTofFileReader(diaFilePath) { SplitPeaksByMobility = true }.LoadAllStaticData(maxThreads: 4).Scans.Cast<TimsDataScan>().ToArray();
+            var splitOnOneThread = new TimsTofFileReader(diaFilePath) { SplitPeaksByMobility = true }.LoadAllStaticData().Scans.Cast<TimsDataScan>().ToArray();
+
+            // By default nothing changes and no scan carries a 1/K0 per peak
+            NUnit.Framework.Assert.That(summed.All(s => s.PeakOneOverK0 == null));
+            NUnit.Framework.Assert.That(split.Select(s => s.NativeId), Is.EqualTo(summed.Select(s => s.NativeId)));
+            summedReader.InitiateDynamicConnection();
+            double[] lookup = summedReader.FrameProxyFactory.OneOverK0LookupArray;
+            summedReader.CloseDynamicConnection();
+            NUnit.Framework.Assert.Multiple(() =>
+            {
+                for (int i = 0; i < summed.Length; i++)
+                {
+                    var (whole, parts) = (summed[i].MassSpectrum, split[i].MassSpectrum);
+                    NUnit.Framework.Assert.That(parts.SumOfAllY, Is.EqualTo(whole.SumOfAllY), split[i].NativeId);
+                    NUnit.Framework.Assert.That(parts.Size, Is.GreaterThanOrEqualTo(whole.Size), split[i].NativeId);
+                    NUnit.Framework.Assert.That(parts.XArray, Is.Ordered, split[i].NativeId);
+                    NUnit.Framework.Assert.That(split[i].PeakOneOverK0.Length, Is.EqualTo(parts.Size), split[i].NativeId);
+                    // Every peak lies in its scan's own mobility range; 1/K0 falls as the mobility scan number rises
+                    NUnit.Framework.Assert.That(split[i].PeakOneOverK0.Min(), Is.GreaterThanOrEqualTo(lookup[split[i].ScanNumberEnd - 1] - 1e-5), split[i].NativeId);
+                    NUnit.Framework.Assert.That(split[i].PeakOneOverK0.Max(), Is.LessThanOrEqualTo(lookup[split[i].ScanNumberStart] + 1e-5), split[i].NativeId);
+                    NUnit.Framework.Assert.That(splitOnOneThread[i].MassSpectrum.XArray, Is.EqualTo(parts.XArray), split[i].NativeId);
+                    NUnit.Framework.Assert.That(splitOnOneThread[i].PeakOneOverK0, Is.EqualTo(split[i].PeakOneOverK0), split[i].NativeId);
+                }
+            });
+            NUnit.Framework.Assert.That(split.Sum(s => s.MassSpectrum.Size), Is.GreaterThan(summed.Sum(s => s.MassSpectrum.Size)));
+
+            var trimming = new TimsTofFileReader(diaFilePath) { SplitPeaksByMobility = true };
+            NUnit.Framework.Assert.Throws<MzLibException>(() => trimming.LoadAllStaticData(new FilteringParams(numberOfPeaksToKeepPerWindow: 200)));
+        }
+
+        [Test]
         public void TestDynamicConnection()
         {
             _testReader.InitiateDynamicConnection();

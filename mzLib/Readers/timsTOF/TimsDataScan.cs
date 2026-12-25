@@ -13,6 +13,12 @@ namespace MassSpectrometry
         public int ScanNumberStart { get; }
         public int ScanNumberEnd { get; }
         public double OneOverK0 { get; }
+        /// <summary>
+        /// The 1/K0 of each peak of <see cref="MsDataScan.MassSpectrum"/>, index for index. Null unless the file was read with
+        /// <see cref="TimsTofFileReader.SplitPeaksByMobility"/>. It describes the spectrum as read: replacing or trimming the
+        /// spectrum breaks the match.
+        /// </summary>
+        public float[] PeakOneOverK0 { get; internal init; }
         public int? PrecursorId { get; }
         public long FrameId { get; }
         /// <summary>
