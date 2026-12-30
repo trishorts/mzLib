@@ -1,5 +1,6 @@
 ﻿using System;
 using Chemistry;
+using MassSpectrometry;
 using NUnit.Framework;
 using Omics.Modifications;
 using Omics.Modifications.IO;
@@ -102,6 +103,21 @@ public static class ModificationTest
         Assert.That(lactylation.ChemicalFormula, Is.EqualTo(ChemicalFormula.ParseFormula("C3H4O2")));
         Assert.That(lactylation.MonoisotopicMass, Is.EqualTo(72.021129).Within(1e-5));
         Assert.That(lactylation.DatabaseReference["Unimod"], Does.Contain("2114"));
+    }
+
+    /// <summary>
+    /// Kynurenine's diagnostic ion is its immonium ion: the residue (C10H10N2O2) less CO, seen at m/z 163.0866.
+    /// The Mods.txt entry once read C9H10N2O3 (m/z 195.0764), two oxygens too many.
+    /// </summary>
+    [Test]
+    public static void KynurenineDiagnosticIonIsItsImmoniumIon()
+    {
+        var kynurenine = Mods.MetaMorpheusProteinModifications.Single(m => m.IdWithMotif == "Oxidation to Kynurenine on W");
+
+        double ion = kynurenine.DiagnosticIons[DissociationType.HCD].Single();
+
+        Assert.That(ion, Is.EqualTo(ChemicalFormula.ParseFormula("C9H10N2O").MonoisotopicMass).Within(1e-6));
+        Assert.That(ion.ToMz(1), Is.EqualTo(163.0866).Within(1e-4));
     }
 
     /// <summary>
