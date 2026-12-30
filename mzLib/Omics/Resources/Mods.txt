@@ -369,7 +369,7 @@ ID   Oxidation to Kynurenine
 TG   W
 PP   Anywhere.
 MT   Less Common
-DI   HCD:C9 H10 N2 O3
+DI   HCD:C9 H10 N2 O1
 CF   C-1 O1
 DR   Unimod; 351.
 //
